@@ -23,7 +23,11 @@
 #define NEXTUFS_STRESS_MAX_PATH 4096
 #define NEXTUFS_STRESS_MAX_FILE (256U * 1024U)
 #define NEXTUFS_STRESS_MAX_OP_DESC 512
+#ifdef __APPLE__
+#define NEXTUFS_STRESS_WAIT_TRIES 1000
+#else
 #define NEXTUFS_STRESS_WAIT_TRIES 20
+#endif
 #define NEXTUFS_STRESS_BATCH_DEFAULT 1
 
 enum nextufs_stress_type {
@@ -111,6 +115,7 @@ struct nextufs_stress_ctx {
 struct nextufs_stress_walk_ctx {
 	const struct nextufs_image *img;
 	struct nextufs_stress_path_vec *vec;
+	int ignore_appledouble;
 	char parent[NEXTUFS_STRESS_MAX_PATH];
 };
 
@@ -582,6 +587,25 @@ nextufs_stress_exec_wait_redirect(char *const argv[], const char *log_path)
 static int
 nextufs_stress_mount_active(const char *mountpoint)
 {
+#ifdef __APPLE__
+	struct stat mount_stat, parent_stat;
+	char parent[NEXTUFS_STRESS_MAX_PATH];
+	char *slash;
+
+	if (strlen(mountpoint) >= sizeof(parent))
+		return 0;
+	strcpy(parent, mountpoint);
+	slash = strrchr(parent, '/');
+	if (slash == NULL)
+		return 0;
+	if (slash == parent)
+		slash[1] = '\0';
+	else
+		*slash = '\0';
+	if (stat(mountpoint, &mount_stat) < 0 || stat(parent, &parent_stat) < 0)
+		return 0;
+	return mount_stat.st_dev != parent_stat.st_dev;
+#else
 	FILE *fp;
 	char line[8192];
 	char resolved[PATH_MAX];
@@ -612,6 +636,7 @@ nextufs_stress_mount_active(const char *mountpoint)
 	}
 	fclose(fp);
 	return 0;
+#endif
 }
 
 static int
@@ -673,8 +698,13 @@ nextufs_stress_fuse_start(struct nextufs_stress_ctx *ctx)
 		argv[4] = "-f";
 		argv[5] = "-o";
 		argv[6] = ctx->write_ctx.policy == NEXTUFS_WRITE_SU
+#ifdef __APPLE__
+			      ? "rw,mode=su,backend=fskit"
+			      : "rw,mode=user,backend=fskit";
+#else
 			      ? "rw,mode=su"
 			      : "rw,mode=user";
+#endif
 		argv[7] = NULL;
 		execvp(argv[0], argv);
 		_exit(127);
@@ -691,16 +721,47 @@ nextufs_stress_fuse_start(struct nextufs_stress_ctx *ctx)
 static int
 nextufs_stress_fuse_stop(struct nextufs_stress_ctx *ctx)
 {
-	char *argv[4];
+	char *argv[5];
 	int status = 0, rc = 0;
 	pid_t got = 0;
+#ifdef __APPLE__
+	int forced = 0;
+#endif
 
 	if (ctx->mountpoint[0] != '\0') {
+#ifdef __APPLE__
+		argv[0] = "umount";
+		argv[1] = ctx->mountpoint;
+		argv[2] = NULL;
+#else
 		argv[0] = "fusermount3";
 		argv[1] = "-u";
 		argv[2] = ctx->mountpoint;
 		argv[3] = NULL;
+#endif
 		rc = nextufs_stress_exec_wait_timeout(argv, 3000);
+#ifdef __APPLE__
+		if (rc < 0) {
+			argv[0] = "diskutil";
+			argv[1] = "unmount";
+			argv[2] = ctx->mountpoint;
+			argv[3] = NULL;
+			rc = nextufs_stress_exec_wait_timeout(argv, 10000);
+		}
+		if (rc < 0 && nextufs_stress_mount_active(ctx->mountpoint)) {
+			/* Only disposable stress fixtures reach this forced cleanup. */
+			forced = 1;
+			argv[2] = "force";
+			argv[3] = ctx->mountpoint;
+			argv[4] = NULL;
+			(void)nextufs_stress_exec_wait_timeout(argv, 10000);
+			rc = -EIO;
+		}
+		if (nextufs_stress_mount_active(ctx->mountpoint))
+			rc = -EBUSY;
+		else if (!forced)
+			rc = 0;
+#endif
 	}
 	if (ctx->fuse_pid > 0) {
 		/* Unmount wakes the FUSE loop. Let final filesystem/container
@@ -1582,7 +1643,7 @@ nextufs_stress_vec_free(struct nextufs_stress_path_vec *vec)
 
 static int
 nextufs_stress_walk_tree(const struct nextufs_image *img, const char *path,
-    struct nextufs_stress_path_vec *vec);
+    struct nextufs_stress_path_vec *vec, int ignore_appledouble);
 
 static int
 nextufs_stress_walk_cb(const struct nextufs_node *node, const char *name,
@@ -1596,6 +1657,10 @@ nextufs_stress_walk_cb(const struct nextufs_node *node, const char *name,
 	if ((name_len == 1 && name[0] == '.') ||
 	    (name_len == 2 && name[0] == '.' && name[1] == '.'))
 		return 0;
+	/* FSKit writes AppleDouble sidecars when extended attributes are absent. */
+	if (ctx->ignore_appledouble && name_len >= 2 &&
+	    name[0] == '.' && name[1] == '_')
+		return 0;
 	if (name_len + 1 > sizeof(namebuf))
 		return -ENAMETOOLONG;
 	memcpy(namebuf, name, name_len);
@@ -1603,12 +1668,13 @@ nextufs_stress_walk_cb(const struct nextufs_node *node, const char *name,
 	if (nextufs_stress_make_child_path(child, sizeof(child), ctx->parent,
 	    namebuf) < 0)
 		return -ENAMETOOLONG;
-	return nextufs_stress_walk_tree(ctx->img, child, ctx->vec);
+	return nextufs_stress_walk_tree(ctx->img, child, ctx->vec,
+	    ctx->ignore_appledouble);
 }
 
 static int
 nextufs_stress_walk_tree(const struct nextufs_image *img, const char *path,
-    struct nextufs_stress_path_vec *vec)
+    struct nextufs_stress_path_vec *vec, int ignore_appledouble)
 {
 	struct nextufs_node node;
 	struct nextufs_stress_walk_ctx walk_ctx;
@@ -1625,6 +1691,7 @@ nextufs_stress_walk_tree(const struct nextufs_image *img, const char *path,
 	memset(&walk_ctx, 0, sizeof(walk_ctx));
 	walk_ctx.img = img;
 	walk_ctx.vec = vec;
+	walk_ctx.ignore_appledouble = ignore_appledouble;
 	memcpy(walk_ctx.parent, path, strlen(path) + 1);
 	return nextufs_directory_iterate_nodes_path(img, path, 0,
 	    nextufs_stress_walk_cb, &walk_ctx);
@@ -1689,9 +1756,14 @@ nextufs_stress_validate_tree(struct nextufs_stress_ctx *ctx,
 	char *expected[NEXTUFS_STRESS_MAX_PATHS];
 	size_t expected_count = 0;
 	size_t i;
+	int ignore_appledouble = 0;
 	int rc;
 
-	rc = nextufs_stress_walk_tree(img, ctx->root_path, &vec);
+#ifdef __APPLE__
+	ignore_appledouble = ctx->backend == NEXTUFS_STRESS_BACKEND_FUSE;
+#endif
+	rc = nextufs_stress_walk_tree(img, ctx->root_path, &vec,
+	    ignore_appledouble);
 	if (rc < 0) {
 		nextufs_stress_vec_free(&vec);
 		return rc;
@@ -2012,6 +2084,11 @@ nextufs_stress_mkdir_op(struct nextufs_stress_ctx *ctx)
 	if (rc < 0)
 		return rc;
 	perms = nextufs_stress_random_perms(ctx) & 0777;
+#ifdef __APPLE__
+	/* FSKit applies the host user's mode checks before FUSE callbacks. */
+	if (ctx->backend == NEXTUFS_STRESS_BACKEND_FUSE)
+		perms |= 0700;
+#endif
 	rc = nextufs_stress_set_op(ctx, "mkdir %s mode=%04o", path, perms);
 	if (rc < 0)
 		return rc;
@@ -2344,6 +2421,16 @@ nextufs_stress_chmod_op(struct nextufs_stress_ctx *ctx)
 	if (rc < 0)
 		return rc;
 	perms = nextufs_stress_random_perms(ctx);
+#ifdef __APPLE__
+	if (ctx->backend == NEXTUFS_STRESS_BACKEND_FUSE) {
+		struct nextufs_stress_path *entry = nextufs_stress_find_path(ctx,
+		    path);
+		struct nextufs_stress_obj *obj = nextufs_stress_find_obj(ctx,
+		    entry->obj_id);
+
+		perms |= obj->type == NEXTUFS_STRESS_DIR ? 0700 : 0600;
+	}
+#endif
 	rc = nextufs_stress_set_op(ctx, "chmod %s mode=%04o", path, perms);
 	if (rc < 0)
 		return rc;
@@ -2823,6 +2910,10 @@ nextufs_stress_apply_positive_op(struct nextufs_stress_ctx *ctx)
 			rc = nextufs_stress_symlink_op(ctx);
 			break;
 		case 7:
+#ifdef __APPLE__
+			if (ctx->backend == NEXTUFS_STRESS_BACKEND_FUSE)
+				break;
+#endif
 			rc = nextufs_stress_mknod_op(ctx);
 			break;
 		case 8:
@@ -2830,6 +2921,10 @@ nextufs_stress_apply_positive_op(struct nextufs_stress_ctx *ctx)
 				rc = nextufs_stress_chmod_op(ctx);
 			break;
 		case 9:
+#ifdef __APPLE__
+			if (ctx->backend == NEXTUFS_STRESS_BACKEND_FUSE)
+				break;
+#endif
 			if (have_nondirs)
 				rc = nextufs_stress_chown_op(ctx);
 			break;
@@ -2850,6 +2945,10 @@ nextufs_stress_apply_positive_op(struct nextufs_stress_ctx *ctx)
 				rc = nextufs_stress_rmdir_op(ctx);
 			break;
 		case 14:
+#ifdef __APPLE__
+			if (ctx->backend == NEXTUFS_STRESS_BACKEND_FUSE)
+				break;
+#endif
 			if (have_files)
 				rc = nextufs_stress_link_op(ctx);
 			break;

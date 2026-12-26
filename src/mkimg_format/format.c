@@ -43,6 +43,7 @@ nextufs_format(const struct nextufs_format_options *opts)
 {
 	struct nextufs_format ctx;
 	long cylno, rpos, blk, i, j, inos, nbpi, fssize;
+	uint32_t cgmask;
 	volatile long warn = 0;
 	char lastbuf[DEV_BSIZE];
 
@@ -156,10 +157,12 @@ nextufs_format(const struct nextufs_format_options *opts)
 	sblock.fs_cgoffset = roundup(
 	    howmany(sblock.fs_nsect, sblock.fs_fsize / DEV_BSIZE),
 	    sblock.fs_frag);
-	for (sblock.fs_cgmask = 0xffffffff, i = sblock.fs_ntrak; i > 1; i >>= 1)
-		sblock.fs_cgmask <<= 1;
+	/* Shift as unsigned to preserve the legacy 32-bit mask without UB. */
+	for (cgmask = UINT32_MAX, i = sblock.fs_ntrak; i > 1; i >>= 1)
+		cgmask <<= 1;
 	if (!POWEROF2(sblock.fs_ntrak))
-		sblock.fs_cgmask <<= 1;
+		cgmask <<= 1;
+	sblock.fs_cgmask = (int32_t)cgmask;
 	for (sblock.fs_cpc = NSPB(&sblock), i = sblock.fs_spc;
 	     sblock.fs_cpc > 1 && (i & 1) == 0;
 	     sblock.fs_cpc >>= 1, i >>= 1)

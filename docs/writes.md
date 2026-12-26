@@ -40,8 +40,8 @@ records in reverse order and syncs the image. This covers allocation maps, inode
 and directory metadata, and overwritten contents, including ENOSPC during growth.
 A successful operation syncs the image before discarding its undo log.
 
-If restoration or its sync fails, the operation returns `EUCLEAN` (reported by
-Linux as "Structure needs cleaning") and a persistent writer session refuses
+If restoration or its sync fails, the operation returns `EUCLEAN` on Linux
+or `ENOTRECOVERABLE` on macOS, and a persistent writer session refuses
 further operations. Close/unmount it and check a copy of the image. A QCOW2 backend
 that has already latched a write failure may reject undo writes; the QCOW2 dirty
 state is preserved rather than claiming that recovery succeeded. Undo restores

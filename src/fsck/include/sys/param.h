@@ -20,7 +20,9 @@
 #define MAXSYMLINKS 8
 #define MAXHOSTNAMELEN 256
 #define MAXNAMLEN 255
+#ifndef NBBY
 #define NBBY 8
+#endif
 
 #define btodb(bytes) ((unsigned)(bytes) >> DEV_BSHIFT)
 #define dbtob(db) ((unsigned)(db) << DEV_BSHIFT)
@@ -30,7 +32,9 @@
 #define isset(a,i) (*(((unsigned char *)(a)) + ((i) / NBBY)) & (1 << ((i) % NBBY)))
 #define isclr(a,i) ((((unsigned char *)(a))[(i) / NBBY] & (1 << ((i) % NBBY))) == 0)
 
+#ifndef howmany
 #define howmany(x, y) (((x) + ((y) - 1)) / (y))
+#endif
 #define roundup(x, y) ((((x) + ((y) - 1)) / (y)) * (y))
 #define powerof2(x) ((((x) - 1) & (x)) == 0)
 

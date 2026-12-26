@@ -1,6 +1,6 @@
 # nextufs
 
-`nextufs` is a Linux userspace tool for working with NEXTSTEP and OPENSTEP UFS
+`nextufs` is a Linux and macOS userspace tool for working with NEXTSTEP and OPENSTEP UFS
 filesystems. It provides one command, `nextufs`, with subcommands for inspecting,
 browsing, mounting, checking, repairing, creating, resizing, and modifying disk
 images.
@@ -9,7 +9,7 @@ images.
 
 - Inspect source layout and filesystem metadata.
 - Browse files and directories without mounting.
-- Mount images through FUSE.
+- Mount images through FUSE when libfuse3 is installed.
 - Check and repair UFS metadata.
 - Create raw UFS filesystems or labeled NeXT disk images.
 - Grow supported raw and labeled images offline.
@@ -52,18 +52,32 @@ Build the command:
 make
 ```
 
-Build without FUSE for offline image operations:
+On Linux, `make` uses libfuse3 by default. Build without FUSE for offline
+image operations:
 
 ```sh
 make WITH_FUSE=0
 make WITH_FUSE=0 test
 ```
 
-The default `WITH_FUSE=1` build includes mounting. Offline builds keep all image
-commands, including fsck, but `mount` returns status 2. Switching modes selects
-the corresponding libraries and command; no clean step is required. Build artifacts are
-separated by mode, and the root `nextufs` symlink selects the last built mode. FUSE-specific test
-targets require `WITH_FUSE=1`.
+On macOS, `make` defaults to `WITH_FUSE=0`, which includes inspection,
+browsing, fsck, image creation, resize, and offline mutation. Mounting requires
+[macFUSE](https://macfuse.github.io/) with libfuse3. Once it is installed, build
+with `make WITH_FUSE=1`. The `mount` command in an offline build returns status 2.
+On macOS 26, select macFUSE's FSKit backend with
+`nextufs mount /path/to/source /path/to/mountpoint -o ro,backend=fskit`.
+Enable the macFUSE file system extensions under System Settings → General →
+Login Items & Extensions → File System Extensions.
+FSKit mounts reject hard-link creation, mutations to existing hardlinked files,
+and renames over an existing destination; the high-level FUSE interface cannot
+perform those safely through FSKit. Read-only access to hardlinked files works.
+In testing, FSKit rejected FIFO creation and reported device-node numbers as
+zero through mounted `stat`. Writable mounts may create `._` AppleDouble
+metadata files inside the image. These limitations do not affect offline image
+commands.
+Switching modes selects the corresponding libraries and command without cleaning.
+Build artifacts are separated by mode, and the root `nextufs` symlink selects
+the last built mode. FUSE test targets require `WITH_FUSE=1`.
 
 The compiler records header dependencies automatically. Changing compiler or
 linker flags invalidates the corresponding build configuration; no clean step is
@@ -181,7 +195,7 @@ limit.
 Apply an offline mutation:
 
 ```sh
-nextufs mkfile /path/to/source /private/tmp/example "hello from Linux"
+nextufs mkfile /path/to/source /private/tmp/example "hello from nextufs"
 nextufs mkfile --policy user --uid 1000 --gid 100 \
   --chmod /path/to/source /private/tmp/example 0600
 ```

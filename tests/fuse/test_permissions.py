@@ -35,6 +35,14 @@ with mounted(disk, work, 'rw,mode=user,uid=123,gid=124') as mount:
     finally:
         os.close(fd)
     if groups:
-        assert (mount / 'file').read_bytes() == b'group access'
+        if sys.platform == 'darwin':
+            try:
+                (mount / 'file').read_bytes()
+            except PermissionError:
+                pass
+            else:
+                raise AssertionError('FSKit granted an unverified group')
+        else:
+            assert (mount / 'file').read_bytes() == b'group access'
 assert disk.read_bytes()[8192 + 0xd1] == 1
 check(disk)

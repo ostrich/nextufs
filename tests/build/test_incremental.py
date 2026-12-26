@@ -5,6 +5,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import time
 from support import ROOT
 
 work = Path(sys.argv[1]) / 'source'
@@ -45,6 +46,9 @@ assert before
 build()
 assert stamps() == before
 header = work / 'include/nextufs_ufs_types.h'
+if sys.platform == 'darwin':
+    # The system GNU Make compares file timestamps at one-second resolution.
+    time.sleep(1.1)
 header.write_text(header.read_text() + '\n/* transitive dependency test */\n')
 build()
 after = stamps()

@@ -1,6 +1,7 @@
 """Native mounted mutations, concurrent clients, ownership and backend parity."""
 
 from concurrent.futures import ThreadPoolExecutor
+import errno
 from pathlib import Path
 import os
 import random
@@ -34,10 +35,21 @@ with mounted(disk, work) as mount:
     b = mount / 'b'
     a.mkdir()
     b.mkdir()
+    if sys.platform == 'darwin':
+        b.rmdir()
     a.rename(b)
     assert b.is_dir() and not a.exists()
     f = mount / 'file'
-    os.link(f, mount / 'alias')
+    if sys.platform == 'darwin':
+        try:
+            os.link(f, mount / 'alias')
+        except OSError as error:
+            assert error.errno == errno.ENOTSUP
+        else:
+            raise AssertionError('FSKit accepted an unsafe hard link')
+        assert not (mount / 'alias').exists()
+    else:
+        os.link(f, mount / 'alias')
     rng = random.Random(59)
     expected = bytearray(b'original')
     with f.open('r+b', buffering=0) as stream:
@@ -55,13 +67,15 @@ with mounted(disk, work) as mount:
                     expected.extend(b'\0' * (offset + len(payload) - len(expected)))
                 expected[offset : offset + len(payload)] = payload
             assert f.read_bytes() == expected
-    assert (mount / 'alias').read_bytes() == expected
+    if sys.platform != 'darwin':
+        assert (mount / 'alias').read_bytes() == expected
     (mount / 'sym').symlink_to('file')
     assert (mount / 'sym').read_bytes() == expected
     os.chmod(f, 0o600)
     os.utime(f, (1234567890, 1234567890))
     assert f.stat().st_mtime == 1234567890
-    (mount / 'alias').unlink()
+    if sys.platform != 'darwin':
+        (mount / 'alias').unlink()
     (mount / 'sym').unlink()
     b.rmdir()
 assert read(disk, '/file') == expected

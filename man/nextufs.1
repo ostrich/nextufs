@@ -1,6 +1,6 @@
 .Dd April 28, 2026
 .Dt NEXTUFS 1
-.Os Linux
+.Os
 .Sh NAME
 .Nm nextufs
 .Nd inspect, mount, check, repair, create, resize, and modify NeXT UFS images
@@ -19,7 +19,7 @@ nextufs mkfile [--policy su|user] [--uid uid] [--gid gid] <operation> <source> <
 .Ed
 .Sh DESCRIPTION
 .Nm
-is a Linux userspace tool for working with
+is a Linux and macOS userspace tool for working with
 .Tn NEXTSTEP
 and
 .Tn OPENSTEP
@@ -29,6 +29,20 @@ filesystem browsing, FUSE mounting, metadata checking and repair, image
 creation, offline growth, and offline file mutation.
 A build made with WITH_FUSE=0 retains image operations but returns status 2
 for mount requests.
+Linux builds enable FUSE by default. macOS builds default to offline operation;
+mounting requires macFUSE with libfuse3 and a WITH_FUSE=1 build.
+On macOS 26, use
+.Cm -o ro,backend=fskit
+to select the macFUSE FSKit backend.
+FSKit mounts reject hard-link creation, mutations to existing hardlinked files,
+and renames over an existing destination to avoid inconsistent hard-link
+identity and a destructive FSKit rename flag conversion.
+Hardlinked files remain readable on these mounts.
+In testing, FSKit rejected FIFO creation and reported device-node numbers as
+zero through mounted stat calls.
+macOS can create AppleDouble
+.Pa ._*
+metadata files on writable mounts.
 .Pp
 .Nm
 understands raw UFS filesystem images, labeled NeXT disk images, standalone
@@ -173,6 +187,8 @@ overridden by
 .Cm uid=
 or
 .Cm gid= .
+On macOS FSKit, supplementary groups are unavailable to FUSE callbacks;
+only the primary gid is used for these checks.
 .It Cm uid Ns = Ns Ar uid
 Override the uid used for permission checks in
 .Cm mode=user .
@@ -180,6 +196,10 @@ Override the uid used for permission checks in
 Override the gid used for permission checks in
 .Cm mode=user .
 .El
+.Pp
+On macOS FSKit, host permission checks may deny operations even when
+.Cm mode=su
+allows them under the image policy.
 .Pp
 Examples:
 .Bd -literal -offset indent
@@ -559,7 +579,8 @@ Reproducible fsck corruption fixtures and repair tests.
 .Sh SEE ALSO
 .Xr fsck 8 ,
 .Xr mount 8 ,
-.Xr fusermount3 1
+.Xr fusermount3 1 ,
+.Xr umount 8
 .Sh BUGS
 Shrinking filesystems is not implemented.
 .Pp

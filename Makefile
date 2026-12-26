@@ -19,7 +19,8 @@ FSCK_CPPFLAGS = -DNeXT=1 -DNeXT_MOD=1 -DFASTLINK=1 \
 BUILD_DIR ?= build
 VERSION ?= $(shell cat VERSION)
 export CC CPPFLAGS CFLAGS FORMAT_CFLAGS FORMAT_CPPFLAGS FSCK_CFLAGS FSCK_CPPFLAGS FUSE_CFLAGS FUSE_LIBS LDFLAGS LDLIBS VERSION
-WITH_FUSE ?= 1
+HOST_OS := $(shell uname -s)
+WITH_FUSE ?= $(if $(filter Darwin,$(HOST_OS)),0,1)
 ifeq ($(filter $(WITH_FUSE),0 1),)
 $(error WITH_FUSE must be 0 or 1)
 endif
@@ -35,7 +36,10 @@ QCOW2_PROBE = $(TEST_BIN_DIR)/qcow2-probe
 QCOW2_FAULT_BIN = $(TEST_BIN_DIR)/qcow2-fault
 QCOW2_WRAPS = -Wl,--wrap=pwrite,--wrap=pread,--wrap=fsync,--wrap=ftruncate
 ifeq ($(WITH_FUSE),1)
-FUSE_CFLAGS := $(shell pkg-config --cflags fuse3)
+ifeq ($(shell pkg-config --exists fuse3 && echo yes),)
+$(error WITH_FUSE=1 requires libfuse3 development files discoverable by pkg-config)
+endif
+FUSE_CFLAGS := $(shell pkg-config --cflags fuse3) $(if $(filter Darwin,$(HOST_OS)),-DFUSE_DARWIN_ENABLE_EXTENSIONS=0)
 FUSE_LIBS := $(shell pkg-config --libs fuse3)
 MOUNT_SRC = src/commands/mount.c
 else
@@ -65,7 +69,17 @@ FSCK_SRCS = alloc_map.c buffer.c byteorder.c device.c dir_repair.c \
 	pass1.c pass1b.c pass2.c pass3.c pass4.c pass5.c session.c setup.c \
 	source.c state.c
 FSCK_OBJS = $(FSCK_SRCS:%.c=$(OBJ_DIR)/src/fsck/%.o)
+ifeq ($(HOST_OS),Darwin)
+FAULT_OBJ =
+FAULT_DYLIB = $(TEST_BIN_DIR)/libnextufs_faults.dylib
+FAULT_DEP = $(FAULT_DYLIB)
+FAULT_LINK = $(FAULT_DYLIB) -Wl,-rpath,@loader_path
+QCOW2_WRAPS =
+else
 FAULT_OBJ = $(OBJ_DIR)/tests/qcow2/io_faults.o
+FAULT_DEP = $(FAULT_OBJ)
+FAULT_LINK = $(FAULT_OBJ) $(QCOW2_WRAPS)
+endif
 PROBE_OBJ = $(OBJ_DIR)/tests/qcow2/backend_probe.o
 CORRUPT_OBJ = $(OBJ_DIR)/tests/fsck/tools/corrupt_raw_case.o
 FS_PROBE_OBJ = $(OBJ_DIR)/tests/api/io_probe.o
@@ -145,18 +159,25 @@ $(CORRUPT_TEST): $(CORRUPT_OBJ) $(LIB) $(WRITE_LIB)
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(CORRUPT_OBJ) $(WRITE_LIB) $(LIB) $(LDLIBS)
 
-$(QCOW2_PROBE): $(PROBE_OBJ) $(FAULT_OBJ) $(LIB)
+ifeq ($(HOST_OS),Darwin)
+$(FAULT_DYLIB): tests/qcow2/io_faults.c $(CONFIG)
 	@mkdir -p $(@D)
-	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(PROBE_OBJ) $(FAULT_OBJ) $(LIB) $(QCOW2_WRAPS) $(LDLIBS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -dynamiclib \
+		-Wl,-install_name,@rpath/libnextufs_faults.dylib -o $@ $<
+endif
 
-$(QCOW2_FAULT_BIN): $(FAULT_OBJ) $(COMMAND_OBJS) $(FORMAT_OBJS) $(FSCK_OBJS) $(LIB) $(WRITE_LIB)
+$(QCOW2_PROBE): $(PROBE_OBJ) $(FAULT_DEP) $(LIB)
 	@mkdir -p $(@D)
-	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(FAULT_OBJ) $(COMMAND_OBJS) \
-		$(FORMAT_OBJS) $(FSCK_OBJS) $(WRITE_LIB) $(LIB) $(FUSE_LIBS) $(QCOW2_WRAPS) $(LDLIBS)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(PROBE_OBJ) $(FAULT_LINK) $(LIB) $(LDLIBS)
 
-$(FS_PROBE): $(FS_PROBE_OBJ) $(FAULT_OBJ) $(WRITE_LIB) $(LIB)
+$(QCOW2_FAULT_BIN): $(FAULT_DEP) $(COMMAND_OBJS) $(FORMAT_OBJS) $(FSCK_OBJS) $(LIB) $(WRITE_LIB)
 	@mkdir -p $(@D)
-	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(QCOW2_WRAPS) $(LDLIBS)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(COMMAND_OBJS) \
+		$(FORMAT_OBJS) $(FSCK_OBJS) $(FAULT_LINK) $(WRITE_LIB) $(LIB) $(FUSE_LIBS) $(LDLIBS)
+
+$(FS_PROBE): $(FS_PROBE_OBJ) $(FAULT_DEP) $(WRITE_LIB) $(LIB)
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(FS_PROBE_OBJ) $(FAULT_LINK) $(WRITE_LIB) $(LIB) $(LDLIBS)
 
 test-tools: all test-binaries
 

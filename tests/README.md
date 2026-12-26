@@ -10,9 +10,9 @@ executable tests, not a second build system.
 | --- | --- | --- |
 | `make test` | Incremental builds, API, CLI, filesystem mutations, generated VDI chains, fsck corpus, helper and runner tests | Python 3, Bash, ordinary build tools |
 | `make test-fsck` | Image layouts, filename validation, detection and repair corpus | Same as `test` |
-| `make test-vdi` | VDI boundaries, chains, rejection, allocation faults, QEMU interoperability, helper and mounted operations | FUSE build, usable `/dev/fuse`, `fusermount3`, QEMU tools |
+| `make test-vdi` | VDI boundaries, chains, rejection, allocation faults, QEMU interoperability, helper and mounted operations | FUSE build and QEMU tools; Linux FUSE or macFUSE |
 | `make test-qcow2` | QCOW2 reads, writes, COW, version/cluster matrix, rejection and injected failures | `qemu-img`, `qemu-io` |
-| `make test-fuse` | Mount lifecycle, credentials, concurrent clients, raw/VDI/QCOW2 native mutations, readback and stress | FUSE build, usable `/dev/fuse`, `fusermount3`, QEMU tools |
+| `make test-fuse` | Mount lifecycle, credentials, concurrent clients, raw/VDI/QCOW2 native mutations, readback and stress | FUSE build and QEMU tools; Linux FUSE or macFUSE |
 | `make test-stress` | Seeded offline and batch campaigns | Ordinary build tools |
 | `make test-image TEST_IMAGE=/path/to/image` | OPENSTEP content/API compatibility and mutation stress on a copy | Supplied OPENSTEP installation image |
 | `make test-all` | All generated-fixture groups above; excludes supplied-image tests | FUSE and QEMU requirements |
@@ -30,6 +30,13 @@ when running the ordinary suite without QEMU; its header-only tests still run.
 `make WITH_FUSE=0 test` exercises the offline build, including the unavailable
 mount command contract. Ordinary tests do not require mounting, QEMU or an OS
 image, even when the program is built with FUSE support.
+On macOS, `make` defaults to the offline build and `make test` runs the same
+generated default suite. macFUSE with libfuse3 is needed to compile and run
+mount tests. The Mac FUSE test helpers use `umount` with a `diskutil` fallback.
+On macOS FSKit, mounted tests expect safe rejection of hard-link creation,
+mutations to existing hardlinked files, overwrite renames and FIFO creation.
+The stress harness ignores macOS-generated
+`._` AppleDouble sidecars while checking all modeled files and running fsck.
 
 For individual cases, build once and invoke the runner directly:
 

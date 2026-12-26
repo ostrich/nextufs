@@ -7,7 +7,7 @@ mkdir -p "$WORK"
 export WORK
 "$NEXTUFS" mkimg --raw --force-overwrite "$WORK/image.raw" 64M >/dev/null
 python3 - <<'PYTEST'
-import json, os, pathlib, resource, subprocess
+import json, os, pathlib, resource, subprocess, sys
 work = pathlib.Path(os.environ['WORK'])
 tool = os.environ['NEXTUFS']
 image = str(work / 'image.raw')
@@ -22,7 +22,7 @@ run('mkfile', '--symlink', image, name, '/link')
 # Constrain address space to show extraction is independent of file size.
 def limit_memory():
     # ASan reserves a large virtual shadow mapping; the normal run tests this bound.
-    if not os.environ.get("NEXTUFS_SANITIZED"):
+    if sys.platform != 'darwin' and not os.environ.get("NEXTUFS_SANITIZED"):
         resource.setrlimit(resource.RLIMIT_AS, (48 * 1024 * 1024,) * 2)
 assert run('browse', '--raw', image, name, capture_output=True,
            preexec_fn=limit_memory).stdout == payload

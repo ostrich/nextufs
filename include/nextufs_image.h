@@ -1,12 +1,18 @@
 #ifndef NEXTUFS_IMAGE_H
 #define NEXTUFS_IMAGE_H
 
+#include <errno.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 
 #include "nextufs_label.h"
+
+/* macOS has no EUCLEAN. Keep a distinct error for incomplete recovery. */
+#if defined(__APPLE__) && !defined(EUCLEAN)
+#define EUCLEAN ENOTRECOVERABLE
+#endif
 
 struct nextufs_superblock {
 	uint32_t sb_off;

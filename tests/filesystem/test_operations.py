@@ -150,7 +150,9 @@ def scenario(work, case, fuse=False):
             if case == 'special':
                 assert stat.S_ISFIFO((base / 'fifo').stat().st_mode)
                 info = (base / 'char').stat()
-                assert stat.S_ISCHR(info.st_mode) and info.st_rdev == 259
+                assert stat.S_ISCHR(info.st_mode)
+                # macFUSE's FSKit stat reply omits the device number.
+                assert info.st_rdev == (0 if sys.platform == 'darwin' else 259)
         check(disk)
 
 

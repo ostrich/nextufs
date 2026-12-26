@@ -7,13 +7,16 @@
 
 #include <errno.h>
 #include <fcntl.h>
-#include <fuse3/fuse.h>
+#include <fuse.h>
 #include <limits.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#ifdef __APPLE__
+#include <sys/stdio.h>
+#endif
 #include <unistd.h>
 #include <time.h>
 
@@ -34,6 +37,9 @@ static uid_t g_mount_uid;
 static gid_t g_mount_gid;
 static int g_mount_uid_set;
 static int g_mount_gid_set;
+#ifdef __APPLE__
+static int g_mount_fskit;
+#endif
 
 static void
 nextufs_effective_ids(uid_t *uid_out, gid_t *gid_out)
@@ -68,6 +74,11 @@ nextufs_fill_mutation_ctx(struct nextufs_write_ctx *ctx)
 	ctx->session = &g_session;
 	if (g_mount_mode == NEXTUFS_MOUNT_USER) {
 		int count = fuse_getgroups(65536, groups);
+#ifdef __APPLE__
+		/* FSKit does not provide the calling process's supplementary groups. */
+		if (count == -ENOSYS || count == -ENOTSUP)
+			count = 0;
+#endif
 		if (count < 0)
 			return count;
 		if (count > 65536)
@@ -126,6 +137,10 @@ nextufs_strip_mode_from_optarg(const char *optarg, char **rebuilt_out)
 	for (token = strtok_r(copy, ",", &saveptr);
 	    token != NULL;
 	    token = strtok_r(NULL, ",", &saveptr)) {
+#ifdef __APPLE__
+		if (strncmp(token, "backend=", 8) == 0)
+			g_mount_fskit = strcmp(token + 8, "fskit") == 0;
+#endif
 		if (strncmp(token, "mode=", 5) == 0) {
 			if (nextufs_parse_mode_option(token + 5) < 0) {
 				free(rebuilt);
@@ -186,9 +201,14 @@ nextufs_build_fuse_args(int argc, char **argv, struct fuse_args *args_out)
 	if (fuse_opt_add_arg(args_out, argv[0]) != 0)
 		return -ENOMEM;
 	for (i = 2; i < argc; i++) {
-		if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
+		const char *optarg = NULL;
+		if (strcmp(argv[i], "-o") == 0 && i + 1 < argc)
+			optarg = argv[++i];
+		else if (strncmp(argv[i], "-o", 2) == 0 && argv[i][2] != '\0')
+			optarg = argv[i] + 2;
+		if (optarg != NULL) {
 			char *rebuilt = NULL;
-			int rc = nextufs_strip_mode_from_optarg(argv[i + 1], &rebuilt);
+			int rc = nextufs_strip_mode_from_optarg(optarg, &rebuilt);
 
 			if (rc < 0) {
 				fuse_opt_free_args(args_out);
@@ -203,7 +223,6 @@ nextufs_build_fuse_args(int argc, char **argv, struct fuse_args *args_out)
 				}
 			}
 			free(rebuilt);
-			i++;
 			continue;
 		}
 		if (fuse_opt_add_arg(args_out, argv[i]) != 0) {
@@ -277,6 +296,58 @@ handle_node(struct fuse_file_info *fi, struct nextufs_node *node)
 }
 
 static int
+nextufs_reject_fskit_hardlinked_node(const struct nextufs_node *node)
+{
+#ifdef __APPLE__
+	/* FSKit can cache each name independently through high-level libfuse. */
+	if (g_mount_fskit && nextufs_node_is_reg(node) && node->inode.nlink > 1)
+		return -ENOTSUP;
+#else
+	(void)node;
+#endif
+	return 0;
+}
+
+static int
+nextufs_reject_fskit_hardlinked_path(const char *path, int follow)
+{
+#ifdef __APPLE__
+	struct nextufs_node node;
+	int rc;
+
+	if (!g_mount_fskit)
+		return 0;
+	rc = mount_lookup(path, follow, &node);
+	if (rc < 0)
+		return rc;
+	return nextufs_reject_fskit_hardlinked_node(&node);
+#else
+	(void)path;
+	(void)follow;
+	return 0;
+#endif
+}
+
+static int
+nextufs_reject_fskit_hardlinked_handle(struct fuse_file_info *fi)
+{
+#ifdef __APPLE__
+	struct nextufs_node node;
+	int rc;
+
+	if (!g_mount_fskit)
+		return 0;
+	rc = handle_node(fi, &node);
+	if (rc < 0)
+		return rc;
+	return nextufs_reject_fskit_hardlinked_node(&node);
+#else
+	(void)fi;
+	return 0;
+#endif
+}
+
+static int
 nextufs_release(const char *path, struct fuse_file_info *fi)
 {
 	(void)path;
@@ -319,6 +390,11 @@ nextufs_open(const char *path, struct fuse_file_info *fi)
 		return rc;
 	if ((fi->flags & (O_WRONLY | O_RDWR)) != 0 && g_mount_readonly)
 		return -EROFS;
+	if ((fi->flags & (O_WRONLY | O_RDWR | O_TRUNC)) != 0) {
+		rc = nextufs_reject_fskit_hardlinked_node(&node);
+		if (rc < 0)
+			return rc;
+	}
 	if ((fi->flags & O_TRUNC) != 0) {
 		rc = nextufs_require_writable();
 		if (rc < 0)
@@ -380,6 +456,9 @@ nextufs_write(const char *path, const char *buf, size_t size, off_t offset,
 		return -EBADF;
 
 	rc = nextufs_require_writable();
+	if (rc < 0)
+		return rc;
+	rc = nextufs_reject_fskit_hardlinked_handle(fi);
 	if (rc < 0)
 		return rc;
 	rc = nextufs_fill_mutation_ctx(&ctx);
@@ -527,6 +606,9 @@ nextufs_unlink(const char *path)
 	rc = nextufs_require_writable();
 	if (rc < 0)
 		return rc;
+	rc = nextufs_reject_fskit_hardlinked_path(path, 0);
+	if (rc < 0)
+		return rc;
 	rc = nextufs_fill_mutation_ctx(&ctx);
 	if (rc < 0)
 		return rc;
@@ -578,14 +660,35 @@ nextufs_rename(const char *from, const char *to, unsigned int flags)
 	struct nextufs_write_ctx ctx;
 	int rc;
 
+#ifdef __APPLE__
+	if (flags & ~RENAME_EXCL)
+		return -EINVAL;
+#else
 	if (flags != 0)
 		return -EINVAL;
+#endif
 	rc = nextufs_require_writable();
+	if (rc < 0)
+		return rc;
+	rc = nextufs_reject_fskit_hardlinked_path(from, 0);
 	if (rc < 0)
 		return rc;
 	rc = nextufs_fill_mutation_ctx(&ctx);
 	if (rc < 0)
 		return rc;
+#ifdef __APPLE__
+	if ((flags & RENAME_EXCL) || g_mount_fskit) {
+		struct nextufs_node existing;
+
+		/* FSKit loses RENAME_SWAP on an existing destination. Refuse an
+		 * overwrite so a swap request cannot silently destroy that file. */
+		rc = nextufs_node_lookup_as(&ctx, &g_img, to, 0, &existing);
+		if (rc == 0)
+			return (flags & RENAME_EXCL) ? -EEXIST : -ENOTSUP;
+		if (rc != -ENOENT)
+			return rc;
+	}
+#endif
 	rc = nextufs_path_rename(&ctx, g_image_path, from, to);
 	if (rc < 0)
 		return rc;
@@ -601,6 +704,12 @@ nextufs_link(const char *from, const char *to)
 	rc = nextufs_require_writable();
 	if (rc < 0)
 		return rc;
+#ifdef __APPLE__
+	/* High-level libfuse gives the alias a distinct node ID. FSKit then
+	 * reports EIO even though the link was created, with unsafe cache state. */
+	if (g_mount_fskit)
+		return -ENOTSUP;
+#endif
 	rc = nextufs_fill_mutation_ctx(&ctx);
 	if (rc < 0)
 		return rc;
@@ -638,6 +747,9 @@ nextufs_chmod(const char *path, mode_t mode, struct fuse_file_info *fi)
 	rc = nextufs_require_writable();
 	if (rc < 0)
 		return rc;
+	rc = nextufs_reject_fskit_hardlinked_path(path, 0);
+	if (rc < 0)
+		return rc;
 	rc = nextufs_fill_mutation_ctx(&ctx);
 	if (rc < 0)
 		return rc;
@@ -657,6 +769,9 @@ nextufs_chown(const char *path, uid_t uid, gid_t gid, struct fuse_file_info *fi)
 	rc = nextufs_require_writable();
 	if (rc < 0)
 		return rc;
+	rc = nextufs_reject_fskit_hardlinked_path(path, 0);
+	if (rc < 0)
+		return rc;
 	rc = nextufs_fill_mutation_ctx(&ctx);
 	if (rc < 0)
 		return rc;
@@ -671,11 +786,14 @@ nextufs_truncate(const char *path, off_t size, struct fuse_file_info *fi)
 {
 	struct nextufs_write_ctx ctx;
 	int rc;
-	(void)fi;
 
 	if (size < 0)
 		return -EINVAL;
 	rc = nextufs_require_writable();
+	if (rc < 0)
+		return rc;
+	rc = fi && fi->fh ? nextufs_reject_fskit_hardlinked_handle(fi) :
+	    nextufs_reject_fskit_hardlinked_path(path, 0);
 	if (rc < 0)
 		return rc;
 	rc = nextufs_fill_mutation_ctx(&ctx);
@@ -703,6 +821,9 @@ nextufs_utimens(const char *path, const struct timespec ts[2],
 	(void)fi;
 
 	rc = nextufs_require_writable();
+	if (rc < 0)
+		return rc;
+	rc = nextufs_reject_fskit_hardlinked_path(path, 0);
 	if (rc < 0)
 		return rc;
 	rc = nextufs_fill_mutation_ctx(&ctx);
@@ -793,6 +914,12 @@ nextufs_mount_main(int argc, char **argv)
 		      "are serialized; writable mounts hold an exclusive image "
 		      "lock.\n",
 		      stdout);
+#ifdef __APPLE__
+		fputs("On macOS, use -o backend=fskit with macFUSE. FSKit mounts "
+		      "reject hard-link creation, mutations to existing hardlinked "
+		      "files, and destination-overwriting renames.\n",
+		      stdout);
+#endif
 		return 0;
 	}
 	struct fuse_args args;
@@ -808,6 +935,9 @@ nextufs_mount_main(int argc, char **argv)
 	g_mount_saw_access_opt = 0;
 	g_mount_uid_set = 0;
 	g_mount_gid_set = 0;
+#ifdef __APPLE__
+	g_mount_fskit = 0;
+#endif
 	rc = nextufs_build_fuse_args(argc, argv, &args);
 	if (rc < 0) {
 		nextufs_report_errno(stderr, "mount", "parse FUSE args", NULL,

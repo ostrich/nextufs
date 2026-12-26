@@ -140,11 +140,14 @@ def preflight(selected, env):
             if not shutil.which(command):
                 raise ValueError(f'requested tests require {command}')
     if 'fuse' in needs:
-        if not shutil.which('fusermount3') or not os.access('/dev/fuse', os.R_OK | os.W_OK):
-            raise ValueError('requested tests require fusermount3 and readable/writable /dev/fuse')
         help_text = subprocess.run([env['NEXTUFS'], 'mount'], capture_output=True)
         if b'mount support is unavailable' in help_text.stderr:
             raise ValueError('requested FUSE tests require a WITH_FUSE=1 build')
+        if sys.platform == 'darwin':
+            if not Path('/Library/Filesystems/macfuse.fs').exists() or not shutil.which('umount'):
+                raise ValueError('requested tests require an installed macFUSE and umount')
+        elif not shutil.which('fusermount3') or not os.access('/dev/fuse', os.R_OK | os.W_OK):
+            raise ValueError('requested tests require fusermount3 and readable/writable /dev/fuse')
     if 'image' in needs and not Path(env.get('TEST_IMAGE', '')).is_file():
         raise ValueError('image tests require --image /path/to/OPENSTEP.img (Make: TEST_IMAGE=...)')
 

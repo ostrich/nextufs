@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import signal
 import subprocess
+import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -61,7 +62,7 @@ def interrupted(signum, frame):
 
 
 @contextmanager
-def mounted(image, work, options="rw"):
+def mounted(image, work, options="rw", compact_options=False):
     """Own one fresh mountpoint; wait for readiness and always reap our process."""
     mount = work / 'mount'
     mount.mkdir()
@@ -69,8 +70,12 @@ def mounted(image, work, options="rw"):
     process = None
     try:
         with (work / 'mount.log').open('wb') as log:
+            fuse_options = (options + ',backend=fskit' if sys.platform == 'darwin'
+                            else options)
+            option_args = ([f'-o{fuse_options}'] if compact_options
+                           else ['-o', fuse_options])
             process = subprocess.Popen([TOOL, 'mount', str(image), str(mount),
-                                        '-o', options, '-f'], stdout=log, stderr=log)
+                                        *option_args, '-f'], stdout=log, stderr=log)
             deadline = time.monotonic() + 10
             while not os.path.ismount(mount):
                 if process.poll() is not None:
@@ -81,13 +86,28 @@ def mounted(image, work, options="rw"):
             try:
                 yield mount
             finally:
-                run('fusermount3', '-u', mount)
+                if sys.platform == 'darwin':
+                    result = subprocess.run(['umount', mount], capture_output=True,
+                                            timeout=10)
+                    if result.returncode != 0:
+                        run('diskutil', 'unmount', mount, timeout=15)
+                else:
+                    run('fusermount3', '-u', mount)
             process.wait(timeout=10)
             if process.returncode != 0:
                 raise AssertionError(f'mount exited {process.returncode}')
     finally:
         if process is not None:
-            subprocess.run(['fusermount3', '-uz', str(mount)], capture_output=True, timeout=10)
+            if sys.platform == 'darwin':
+                if os.path.ismount(mount):
+                    subprocess.run(['diskutil', 'unmount', str(mount)],
+                                   capture_output=True, timeout=15)
+                if os.path.ismount(mount):
+                    subprocess.run(['diskutil', 'unmount', 'force', str(mount)],
+                                   capture_output=True, timeout=15)
+            else:
+                subprocess.run(['fusermount3', '-uz', str(mount)],
+                               capture_output=True, timeout=10)
         if process is not None and process.poll() is None:
             process.terminate()
             try:
