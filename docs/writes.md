@@ -1,82 +1,167 @@
-# Image ownership and write failures
+# Editing and repairing images
 
-Writable image opens hold a nonblocking exclusive `flock` on the head file.
-Read-only opens and backing files hold shared locks. A conflicting cooperating
-process gets an error instead of observing or changing an in-progress operation.
-These are advisory locks: software that does not use the same locking convention,
-including a VM, must still be stopped before modifying its images. Locks follow
-file identity, so opening a hardlink does not bypass ownership.
+Shut down the VM and unmount the image before editing it. Keep the
+original intact. For a standalone disk, make a copy under a new name.
 
-A writable FUSE mount keeps one `nextufs_write_session` open until unmount and
-serializes callbacks, including when clients issue concurrent requests. Offline
-mutation calls use a one-operation session unless the caller supplies
-`nextufs_write_ctx.session`. Initialize the entire context to zero before setting
-credentials. The public session API is serialized, not thread-safe: its owner
-must serialize calls. Replacing the source path with a different file while the
-session is open causes mutations to fail with `ESTALE`. Check the return value
-of `nextufs_write_session_close()` for final sync failures.
+```sh
+cp disk.img work.img
+nextufs info work.img
+nextufs fsck -n work.img
+```
 
-Filesystem writers persist the UFS dirty state before changing metadata or data.
-A successful close, or a verified rollback of a one-shot operation, restores an
-initially clean filesystem to clean. Preexisting unclean state is preserved as
-corrupted; failed recovery leaves the image unclean. A terminated writer therefore
-cannot cause `fsck -p` to skip its image as clean. This state flag does not replace
-the undo log or provide crash recovery.
+For [VirtualBox snapshots](vdi.md) or [QCOW2 overlays](qcow2.md), make
+sure your working copy includes the data inherited from earlier images.
+Copying an overlay alone leaves it dependent on its parents.
 
-Files use the original signed 32-bit size limit (2 GiB minus one byte). Growth
-preserves sparse holes, and directories can use indirect blocks. User-policy
-allocation honors `fs_minfree`; privileged writers can use the reserve. New files
-inherit the parent directory's group, and unprivileged content changes clear
-set-user-ID and set-group-ID bits. FUSE retains access rights on open descriptors
-through later permission changes.
+## Check and repair UFS
 
-## Returned failures
+Use `nextufs fsck -n` for diagnosis. It opens the image read-only and
+declines all repairs. Status 8 can mean the checker found damage or that
+it couldn't complete the check. Read the output before deciding to repair.
 
-Each offline or mounted file mutation records the previous bytes before writing
-them. The operation-local undo log uses an anonymous temporary file, keeping RAM
-usage independent of file size. It requires temporary disk space proportional to
-the bytes written, including repeated metadata writes. A failed operation restores
-records in reverse order and syncs the image. This covers allocation maps, inode
-and directory metadata, and overwritten contents, including ENOSPC during growth.
-A successful operation syncs the image before discarding its undo log.
+If the image is damaged, [extract](browse.md) any files you can't afford
+to lose first. Repairs can discard damaged files and reconnect others by
+inode number under `/lost+found`.
 
-If restoration or its sync fails, the operation returns `EUCLEAN` on Linux
-or `ENOTRECOVERABLE` on macOS, and a persistent writer session refuses
-further operations. Close/unmount it and check a copy of the image. A QCOW2 backend
-that has already latched a write failure may reject undo writes; the QCOW2 dirty
-state is preserved rather than claiming that recovery succeeded. Undo restores
-virtual filesystem bytes; it need not restore the exact container allocation
-layout or reclaim newly appended host clusters. VDI block allocation publishes
-its allocation count before the map reference and restores both on returned
-metadata-write failures. If that restoration fails, the backend rejects further
-writes. Ambiguous parent UUIDs are rejected rather than selecting a directory entry.
+```sh
+nextufs fsck work.img
+nextufs fsck -n work.img
+nextufs browse work.img /lost+found
+```
 
-Resize uses the same undo mechanism for growth metadata and saves the disk-label
-region before modifying it. On recoverable failure it restores metadata and the
-previous host file length. Cylinder-summary evacuation commits a consistent move
-before restarting growth; a later growth failure may therefore leave those valid
-moves in place. Formatter geometry is fully checked before creating or truncating the output.
-Creation is a separate operation: it holds the target
-lock through label creation, formatting and final sync, but a failed creation can
-leave an incomplete output file.
+The first command asks about repairs. Use `fsck -y` on the copy if you're
+prepared to accept every proposed change. If the checker prints
+`Run fsck again to clean.`, run another writable pass even if it returned
+zero. A read-only check can confirm the repairs but can't clear the dirty
+flag. Finish with `fsck -n` and check the files you care about.
 
-## Write ordering audit
+If the primary superblock is damaged, look for the list of backup
+locations that `mkimg` printed when it formatted the disk. If the list
+for this filesystem includes sector 16, try
+`nextufs fsck -n -b 16 work.img`. The number counts 1 KiB units from the
+start of UFS, even on a labeled disk. A writable run with `-b` can replace
+the primary superblock with the selected copy.
 
-| Operation | Ordering and remaining crash exposure |
+## Add a file without mounting
+
+`mkfile --from-file` takes the destination inside the image first and the
+host file last. The destination must be new. It copies bytes, so set the
+mode separately for an executable.
+
+```sh
+nextufs mkfile --mkdir work.img /tools
+nextufs mkfile --from-file work.img /tools/demo ./demo
+nextufs mkfile --chmod work.img /tools/demo 0755
+nextufs browse --raw work.img /tools/demo > demo.readback
+cmp ./demo demo.readback
+nextufs fsck -n work.img
+```
+
+For short text, pass a string directly. `mkfile` doesn't add a newline.
+By default it acts as the superuser inside the image. Here the first two
+commands create a file and give it to user 501. The last appends to it
+as that user.
+
+```sh
+nextufs mkfile work.img /note "hello"
+nextufs mkfile --chown work.img /note 501 20
+nextufs mkfile --policy user --uid 501 --gid 20 --append work.img /note '!'
+```
+
+Put the policy and IDs before the operation. Omitted IDs default to
+zero. New files inherit their parent directory's group. Non-root users
+can't allocate from the filesystem's reserved space. A file can grow to
+2 GiB minus one byte, including holes.
+
+`--overwrite` and `--append` require an existing regular file. All hard
+links to the file see the update. To replace just one entry, create a
+new file under a spare name and use `--rename` to move it into place.
+
+## Create a disk
+
+`nextufs mkimg --label Work work.img 64M` creates a 64 MiB NeXT disk
+with one UFS partition. It reserves the first 160 KiB for the label and
+boot area. The new filesystem contains only the root directory and
+`lost+found`. You'll still need an operating system and boot loader to
+boot from it.
+
+With this size you may see `32 sector(s) in last cylinder unallocated`.
+The partition ends partway through the last cylinder. You can confirm
+with `nextufs info work.img` that the filesystem fills the partition.
+Save the list of backup superblocks that `mkimg` prints in case you
+need [an alternate superblock](#check-and-repair-ufs) later.
+
+Use `--dry-run` to check the layout before creating a file. The formatter
+refuses to overwrite an existing path unless you pass `--force-overwrite`.
+That option truncates the file, even if it contains a VM disk. Naming
+the target `.vdi` or `.qcow2` doesn't select a container format.
+
+## Grow a disk
+
+```sh
+nextufs resize grow work.img 512M
+nextufs info work.img
+nextufs fsck -n work.img
+```
+
+`512M` is the new total file length, including any disk label. It must
+exceed the current file length, even if UFS uses only part of the disk.
+Bare numbers count 1 KiB sectors. Both `mkimg` and `resize grow` stop at
+4,294,836,224 bytes (4 GiB minus 128 KiB) by default. Use `--force-size`
+only if you can forgo NEXTSTEP and OPENSTEP compatibility.
+
+If growth fails, check the [layout](browse.md#read-the-layout).
+
+- A raw filesystem must start at byte zero. A labeled disk must have one
+  `4.3BSD` root partition that runs to the end of the file. The label
+  copies must agree on the partition boundaries and fit the new size.
+- The new partition length must be a multiple of the fragment size.
+  A partial final cylinder group is fine if there's room for its metadata.
+  If the target ends before that metadata, choose a larger size.
+- VDI and QCOW2 containers can't be grown in place. Shrinking is unsupported.
+
+## What happens if a write fails?
+
+Readers take shared advisory locks. A writer takes an exclusive lock on
+the image you name and shared locks on its parents. If the exclusive
+lock is busy, a write request fails immediately. The checker can fall
+back to read-only access and will print `NO WRITE`. Other software may
+ignore these locks.
+
+When you open a clean filesystem for editing, `nextufs` marks it dirty
+and syncs that change before the first write. A successful close restores
+the clean flag. An already unclean filesystem stays unclean until a
+writable check.
+
+| Operation | What can remain after an error |
 | --- | --- |
-| Create | Allocate storage and initialize the inode before inserting its directory entry. An interruption can leave unreferenced allocations. |
-| Rename | Replace the destination, insert the new name, remove the old name, then update parent/link metadata. One shared parent inode state is used for sibling replacement. An interruption can leave intermediate namespace/link counts. |
-| Write/grow | Preserve existing blocks; allocate or extend only needed runs. Zero newly exposed bytes, update pointers and accounting, then sync. Existing-data writes are in place. |
-| Shrink/unlink | Remove storage and indirect metadata incrementally and update inode/link accounting. An interruption can leave stale pointers or allocation counts. |
-| Resize | Evacuate obstructing summary storage, extend the host file, update label/groups/superblocks, then sync. Returned failures attempt rollback; interruption can leave partial growth. |
+| `mkfile` or a write through FUSE | The writer tries to undo the failed operation. Earlier successful operations remain. A single host command such as `cp` can issue many writes. |
+| `resize grow` | The writer tries to restore the old length, labels and metadata. It may already have moved data to make room for a larger cylinder summary. Those moves can survive a failed resize. |
+| `fsck` | Repairs take effect as the checker writes them. Check the copy again before using it. |
+| `mkimg` | Formatting can leave an incomplete file. `--force-overwrite` truncates the old file and can't restore it. |
 
-**This is not a durable journal or a power-loss guarantee.** The undo file is
-unlinked and disappears when the process exits. Process death, torn writes and
-storage reordering can interrupt the sequences above. Keep a copy for repair or
-modification of valuable images. QCOW2 metadata ordering/dirty marking does not
-make the UFS operation atomic, and v2 has no v3 dirty bit.
+File changes use an anonymous temporary file to save the bytes about to be
+overwritten. Allow temporary space for data and repeated metadata writes.
+On error, the writer replays these records in reverse order and syncs the
+image. Restoring guest bytes can still leave a larger VDI or QCOW2 file.
 
-Tests cover returned syscall errors, malformed geometry, competing writers,
-failed growth, directory replacement, sparse reads, near-full overwrites and
-concurrent mounted clients. They do not establish crash recovery or guest-boot
-compatibility. See [the test guide](../tests/README.md).
+The undo file disappears when the process exits. After a crash or power
+loss, or if rollback itself fails, stop writing and unmount the image.
+Preserve a copy, check the VM container if applicable, then run
+`nextufs fsck -n` on the copy. An interrupted rename can leave missing or
+extra names. An interrupted allocation or truncation can leave block maps
+out of sync with the files that use them.
+
+### C callers
+
+Zero-initialize [`nextufs_write_ctx`](../include/nextufs_mutate.h) before
+setting the policy and credentials. Leaving `session` null gives each call
+its own open and close. A writable FUSE mount keeps one
+`nextufs_write_session` until unmount and serializes callbacks. Other
+callers sharing a session must serialize operations themselves.
+
+Replacing the file at the session's path makes subsequent changes fail
+with `ESTALE`. If undo or its sync fails, the call returns `-EUCLEAN`
+on Linux or `-ENOTRECOVERABLE` on macOS and the session refuses further
+writes. Check the return value of `nextufs_write_session_close()` for
+a final sync error.

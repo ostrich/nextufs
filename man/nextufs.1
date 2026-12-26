@@ -1,610 +1,525 @@
-.Dd April 28, 2026
+.Dd December 26, 2026
 .Dt NEXTUFS 1
 .Os
 .Sh NAME
 .Nm nextufs
-.Nd inspect, mount, check, repair, create, resize, and modify NeXT UFS images
+.Nd read and write NEXTSTEP and OPENSTEP UFS images
 .Sh SYNOPSIS
-.Bd -literal -offset indent
-nextufs [-h|--help]
-nextufs --version
-nextufs info [--json] <source>
-nextufs browse [--raw|--json] <source> [path]
-nextufs mount <source> <mountpoint> [fuse options ...]
-nextufs fsck [-n|-N|-y|-Y] [-p] [-P] [-b block] [-d] <source> [...]
-nextufs mkimg [options] <target> <size> [raw-geometry-args...]
-nextufs resize grow [--force-size] <source> <size-1k-sectors>
-nextufs mkfile [--policy su|user] [--uid uid] [--gid gid] <source> <path> <contents>
-nextufs mkfile [--policy su|user] [--uid uid] [--gid gid] <operation> <source> <operation-args...>
-.Ed
-.Sh DESCRIPTION
 .Nm
-is a Linux and macOS userspace tool for working with
-.Tn NEXTSTEP
-and
-.Tn OPENSTEP
-UFS filesystems.
-It uses a single public command with subcommands for source inspection,
-filesystem browsing, FUSE mounting, metadata checking and repair, image
-creation, offline growth, and offline file mutation.
-A build made with WITH_FUSE=0 retains image operations but returns status 2
-for mount requests.
-Linux builds enable FUSE by default. macOS builds default to offline operation;
-mounting requires macFUSE with libfuse3 and a WITH_FUSE=1 build.
-On macOS 26, use
-.Cm -o ro,backend=fskit
-to select the macFUSE FSKit backend.
-FSKit mounts reject hard-link creation, mutations to existing hardlinked files,
-renames over an existing destination, and unlinking an open file to avoid
-inconsistent hard-link identity, a destructive FSKit rename flag conversion,
-and premature removal of a file still in use.
-Hardlinked files remain readable on these mounts.
-In testing, FSKit rejected FIFO creation and reported device-node numbers as
-zero through mounted stat calls.
-macOS can create AppleDouble
-.Pa ._*
-metadata files on writable mounts.
-.Pp
+.Fl h | Fl -help | Fl -version
 .Nm
-understands raw UFS filesystem images, labeled NeXT disk images, standalone
-VirtualBox VDI images, VirtualBox differencing VDI chains, and standard
-QCOW2 v2/v3 images with raw/QCOW2 external backing chains.
-For VDI chains, pass the current chain head to
-.Nm .
-Use
-.Pa tools/vdi_chain.py
-from the
-.Pa tools/
-directory to identify the base, intermediate, and head images in a VM
-directory.
-.Ss QCOW2 sources
-QCOW2 support is native, including in offline builds.
-Pass the current chain head to image commands. Only that head is modified;
-backing files are opened read-only. Relative backing paths resolve from the
-child image's directory. Explicit backing formats are honored; otherwise raw
-or QCOW2 is detected from contents. Chains are limited to 32 files.
-.Pp
-Supported images use standard L2 entries, 16-bit refcounts, and clusters from
-512 bytes through 2 MiB. Sparse, preallocated, and zero clusters are supported.
-Compressed clusters, encryption, internal snapshots, extended L2 entries,
-external data files, lazy refcounts, dirty/corrupt images, and unsupported
-feature flags are rejected before writes. Metadata limits are 32 MiB for L1
-tables, 8 MiB for refcount tables, and 16777216 physical clusters.
-.Pp
-Use images that are not in use by a VM or another writer. Interrupted v3 writes
-leave the container dirty; nextufs does not repair QCOW2 metadata.
-Version 2 has no dirty flag and needs a container check after interrupted writes.
-UFS mutations are not transactional. New allocations append; host free space
-is not reused or compacted. QCOW2 creation and resize are not supported.
-.Pp
-Info output adds source_format (raw, vdi, or qcow2), preserving source_kind,
-and distinguishes physical head file size from virtual disk size.
-.Pp
-The source tree includes a read-only chain discovery helper:
-.Bd -literal -offset indent
-tools/qcow2_chain.py scan [--json] /path/to/images
-tools/qcow2_chain.py trace [--json] /path/to/head.qcow2
-.Ed
-It reports discovered bases, intermediates, heads, branches, sizes, and backing
-paths. Referenced parents outside the scanned directory are included; roles are
-relative to discovered files. Trace output runs from base to selected file.
-Header feature notes do not establish container or filesystem integrity.
-Missing parents, cycles, malformed headers, and excessive chain depth return
-status 1 with partial results. JSON output contains images, errors, scope, and
-validation. QEMU is not required.
-.Sh GLOBAL OPTIONS
-.Bl -tag -width Ds
-.It Fl h , Fl -help
-Show top-level usage.
-.It Fl -version
-Show the
+.Cm info
+.Op Fl -json
+.Ar image
 .Nm
-version.
-.El
-.Sh COMMANDS
-.Ss info
-.Bd -literal -offset indent
-nextufs info [--json] <source>
-.Ed
-.Pp
-Show source layout and filesystem information.
-The report includes source type, source size, slice layout, filesystem size,
-compatibility ceiling, block and fragment geometry, cylinder group counts,
-free-space counters, and disk-label details when present.
-.Bl -tag -width Ds
-.It Fl -json
-Emit JSON instead of human-readable text.
-The JSON output is built from the same collected source and filesystem
-information as the text report.
-.El
-.Ss browse
-.Bd -literal -offset indent
-nextufs browse [--raw|--json] <source> [path]
-.Ed
-.Pp
-Browse a filesystem without mounting it.
-With no
-.Ar path ,
-prints root inode information and the root directory listing.
-With
-.Ar path ,
-also resolves that path and prints inode information.
-Directory targets are listed, symbolic links show their target, and regular
-files include a short data preview.
-.Bl -tag -width Ds
-.It Fl -raw
-Emit only the contents of the regular file named by
-.Ar path .
-.It Fl -json
-Emit a JSON array of metadata objects with no headings or previews.
-Each object has the fields inode, mode (including file type), uid, gid,
-size (bytes), atime, mtime (Unix seconds), and name.
-All numeric fields, including mode, are decimal integers.
-Names use JSON string escaping and are expected to be UTF-8.
-The first object describes the requested path and uses the name
-.Sq . .
-For a directory, subsequent objects describe immediate children,
-excluding the dot and dot-dot entries.
-The final path component and child symbolic links are not followed.
-Intermediate path components are resolved normally.
-Diagnostics go to standard error; on nonzero exit, discard any partial output.
-.El
-.Ss mount
-.Bd -literal -offset indent
-nextufs mount <source> <mountpoint> [fuse options]
-.Ed
-.Pp
-Mount a source image through FUSE.
-Mounts default to read-only unless a writable mount is explicitly requested.
-Options not handled by
+.Cm browse
+.Op Fl -json
+.Ar image
+.Op Ar path
 .Nm
-are passed through to FUSE.
-.Pp
-The following
-.Fl o
-options are interpreted by
-.Nm :
-.Bl -tag -width "mode=user"
-.It Cm ro
-Open the source read-only.
-This is the default when neither
-.Cm ro
-nor
-.Cm rw
-is supplied.
-.It Cm rw
-Open the source read-write and allow mutating FUSE operations.
-.It Cm mode=su
-Use superuser-style filesystem access policy.
-In read-only mounts, this allows full read access through the mounted
-filesystem.
-In writable mounts, it allows write operations without enforcing image-owner
-permission checks.
-This is the default mount policy.
-.It Cm mode=user
-Use user-style filesystem access policy.
-Permission checks are enforced using the caller's FUSE uid/gid, unless
-overridden by
-.Cm uid=
-or
-.Cm gid= .
-On macOS FSKit, supplementary groups are unavailable to FUSE callbacks;
-only the primary gid is used for these checks.
-.It Cm uid Ns = Ns Ar uid
-Override the uid used for permission checks in
-.Cm mode=user .
-.It Cm gid Ns = Ns Ar gid
-Override the gid used for permission checks in
-.Cm mode=user .
-.El
-.Pp
-On macOS FSKit, host permission checks may deny operations even when
-.Cm mode=su
-allows them under the image policy.
-.Pp
-Examples:
-.Bd -literal -offset indent
-nextufs mount image.img /mnt/nextufs
-nextufs mount image.img /mnt/nextufs -o rw,mode=su
-nextufs mount image.img /mnt/nextufs -o mode=user,uid=1000,gid=100
-.Ed
-.Ss fsck
-.Bd -literal -offset indent
-nextufs fsck [-n|-y] [-p] [-P] [-b block] [-d] <source> [...]
-.Ed
-.Pp
-Check and optionally repair UFS metadata.
+.Cm browse
+.Fl -raw
+.Ar image path
+.Nm
+.Cm mount
+.Ar image directory
+.Op Fl f
+.Op Fl o Ar options
+.Op Ar fuse-options ...
 .Nm
 .Cm fsck
-uses the shared source backend, so the same raw, labeled, standalone VDI, and
-VDI-chain source handling is used by the rest of the tool.
-.Pp
-Pass the current VDI chain head when checking or repairing a VDI chain.
-.Bl -tag -width Ds
-.It Fl n , Fl N
-Answer no to repair prompts.
-This is the usual non-mutating check mode.
-.It Fl y , Fl Y
-Answer yes to repair prompts.
-This repairs metadata and modifies the source.
-.It Fl p
-Run in preen mode.
-.It Fl P
-Force preen mode.
-.It Fl b Ar block
-Use an alternate superblock location.
-The block may be supplied as
-.Fl b Ns Ar block
-or
-.Fl b Ar block .
-.It Fl d
-Enable checker debug output.
-.El
-.Ss mkimg
-.Bd -literal -offset indent
-nextufs mkimg [options] <target> <size> [raw-geometry-args...]
-.Ed
-.Pp
-Create a new UFS image.
-By default,
+.Op Fl n | Fl y | Fl p | Fl P
+.Op Fl d
+.Op Fl b Ar sector
+.Ar image ...
 .Nm
 .Cm mkimg
-creates a labeled NeXT disk image with a 160 KiB front porch, NeXT disk label,
-and UFS root slice.
+.Op Fl -raw | Fl -label Ar name
+.Op Fl -dry-run
+.Op Fl -force-size
+.Op Fl -force-overwrite
+.Ar image size
+.Op Ar geometry ...
+.Nm
+.Cm resize grow
+.Op Fl -force-size
+.Ar image size
+.Nm
+.Cm mkfile
+.Op Fl -policy Ar policy
+.Op Fl -uid Ar uid
+.Op Fl -gid Ar gid
+.Op Ar operation
+.Ar image operands ...
+.Sh DESCRIPTION
+.Nm
+works with UFS filesystems in raw images, NeXT-labeled disks and CDs,
+VirtualBox VDI files and QCOW2 files.
+The
+.Ar image
+argument names a file on the host.
+Paths within the filesystem start at the root of the image.
+Only
+.Cm mount
+requires FUSE.
+.Pp
+Shut down the VM before opening its disk.
+For a snapshot chain, specify the head of the branch to use.
+Writes change the named file in place.
+Editing a shared parent can invalidate its children.
+Keep a copy before making changes.
+.Pp
+Use
+.Fl h
+or
+.Fl -help
+alone or after a command for usage.
+.Fl -version
+prints the version and build revision.
+.Sh COMMANDS
+.Ss info
+Report the image format, disk label if present, UFS partition, block and
+fragment sizes, cylinder groups and free space.
+The backing file size is the length of the named host file.
+The image size is the capacity of the virtual disk.
+Offsets are relative to the start of that disk.
+.Bl -tag -width "--json"
+.It Fl -json
+Print a JSON object with sizes and offsets in bytes.
+.Va source_format
+is
+.Cm raw ,
+.Cm vdi
+or
+.Cm qcow2 .
+A raw image can contain a disk label.
+.Va used_disk_label
+indicates whether the label supplied the partition boundaries.
+.El
+.Ss browse
+Print the root inode and directory listing.
+If given a
+.Ar path ,
+also print its inode and either a directory listing or a hexadecimal
+preview of up to 256 bytes of a regular file.
+Symbolic links resolve within the image, including absolute links.
+.Bl -tag -width "--json"
+.It Fl -raw
+Follow links and write the complete contents of a regular file to
+standard output without headings.
+This option requires a
+.Ar path .
+.It Fl -json
+Print an array of metadata records for
+.Ar path
+or, by default, the root.
+Follow intermediate symbolic links but report a final link itself.
+The first record describes the requested object and has the name
+.Sq \&. .
+For a directory, the remaining records describe its immediate children,
+excluding
+.Sq \&.
+and
+.Sq .. .
+.Pp
+Each record contains
+.Va inode ,
+.Va mode
+(including the file type),
+.Va uid ,
+.Va gid ,
+.Va size
+in bytes,
+.Va atime
+and
+.Va mtime
+in Unix seconds,
+.Va name
+and
+.Va name_bytes_hex .
+Numbers are decimal integers.
+Invalid UTF-8 bytes are replaced with U+FFFD in the display name.
+Use
+.Va name_bytes_hex
+to recover the original bytes.
+.El
+.Pp
+Discard partial output if the command fails.
+.Ss mount
+Mount the image on an existing directory.
+By default the mount is read-only and runs in the background.
+Use
+.Fl f
+to stay in the foreground.
+.Nm
+serializes filesystem requests and passes other FUSE options to libfuse.
+.Pp
+Supply a comma-separated list with
+.Fl o .
+.Bl -tag -width "mode=user"
+.It Cm ro
+Open the image read-only (default).
+.It Cm rw
+Allow writes and hold an exclusive lock until unmount.
+If both
+.Cm ro
+and
+.Cm rw
+occur, the last one selects how the image is opened.
+.It Cm mode=su
+Bypass permission checks inside the image (default).
+New files belong to UID 0.
+Host access restrictions still apply.
+.It Cm mode=user
+Check image permissions using the caller's credentials.
+.It Cm uid= Ns Ar uid , Cm gid= Ns Ar gid
+Override the caller's UID or primary GID for
+.Cm mode=user .
+Use decimal IDs from 0 to 32767.
+These options leave existing file ownership unchanged.
+.It Cm backend=fskit
+Select macFUSE's FSKit backend on macOS.
+Only the primary group is available for permission checks.
+.El
+.Pp
+On FSKit mounts,
+.Nm
+refuses hard-link creation, changes to files with multiple hard links,
+renames over existing destinations and unlinking open files.
+Such files remain readable.
+macOS may create AppleDouble
+.Pa ._*
+files on writable mounts.
+.Pp
+Unmount with
+.Cm fusermount3 Fl u Ar directory
+on Linux or
+.Cm umount Ar directory
+on macOS.
+.Ss fsck
+Check UFS metadata on each image in turn.
+By default the checker requests write access and prompts for repairs.
+If it falls back to read-only access it prints
+.Dq NO WRITE .
+Use
+.Fl n
+to ensure a read-only check.
+Specify each option separately.
+.Bl -tag -width "-b sector"
+.It Fl n , Fl N
+Open read-only and answer no to all repairs.
+.It Fl y , Fl Y
+Answer yes to all repairs.
+The checker may discard damaged files or reconnect them in
+.Pa /lost+found .
+.It Fl p
+Run in preen mode, skipping filesystems marked clean.
+Automatically repair routine inconsistencies and stop on unexpected damage.
+Requires write access.
+.It Fl P
+Run the same automatic checks and repairs even if marked clean.
+.It Fl b Ar sector
+Read an alternate superblock at this decimal offset in 1024-byte units
+from the start of the UFS partition.
+.Cm mkimg
+prints backup locations when it formats the filesystem.
+A writable check can copy the alternate over the primary superblock.
+The form
+.Fl b Ns Ar sector
+is also accepted.
+.It Fl d
+Print debugging information.
+.El
+.Pp
+If the checker requests another pass to mark the filesystem clean,
+run it again with write access.
+A successful
+.Fl n
+check cannot update that flag.
+.Pp
+Always supply an image when checking a disk file.
+Without operands the Linux checker consults
+.Pa /etc/fstab
+for UFS filesystems.
+On macOS the checker requires a regular image file.
+.Ss mkimg
+Create a NeXT disk image with a version 3 label and one UFS root
+partition starting 160 KiB into the disk.
+The specified
+.Ar size
+includes this reserved space.
+The new filesystem contains a root directory and
+.Pa /lost+found .
+No operating system or boot loader is installed.
+.Bl -tag -width "--force-overwrite"
+.It Fl -label Ar name
+Set the disk label.
+The default is the last component of the image filename.
+The label holds up to 23 bytes of the name.
+.It Fl -raw
+Create a filesystem starting at byte zero without a disk label.
+Incompatible with
+.Fl -label .
+.It Fl -dry-run
+Check the geometry and print the proposed layout without opening the target.
+.It Fl -force-overwrite
+Truncate an existing target.
+By default creation fails if the path already exists.
+.It Fl -force-size
+Allow a size above the compatibility limit in
+.Sx IMAGE SIZES .
+.El
+.Pp
 With
 .Fl -raw ,
-it creates a raw UFS filesystem starting at byte zero.
-.Pp
-Existing targets are not overwritten unless
-.Fl -force-overwrite
-is supplied.
-.Pp
-Bare numeric sizes are interpreted as 1 KiB sectors in both labeled and raw
-modes.
-.Pp
-Sizes may also use
-.Cm K ,
-.Cm M ,
-or
-.Cm G
-suffixes.
-Suffixes always represent bytes.
-.Bl -tag -width Ds
-.It Fl -raw
-Create a raw UFS filesystem image at byte zero.
-.It Fl -label Ar name
-Set the NeXT disk label name for a labeled image.
-This option is invalid with
-.Fl -raw .
-If omitted, the label is derived from the target filename.
-.It Fl -dry-run
-Print the planned layout without creating or modifying the target.
-.It Fl -force-size
-Allow a target size above the NEXTSTEP/OPENSTEP compatibility ceiling.
-Without this option,
-.Nm
-rejects sizes above 4294836224 bytes, or 4194176 1 KiB sectors.
-.It Fl -force-overwrite
-Replace an existing target file.
-.It Fl h , Fl -help
-Show
-.Cm mkimg
-usage.
-.El
-.Pp
-When
-.Fl -raw
-is used, optional raw geometry arguments may follow
-.Ar size :
-.Bd -literal -offset indent
-nsect ntrak bsize fsize cpg minfree rps nbpi opt
-.Ed
-.Pp
-These are low-level UFS formatter parameters:
-sectors per track, tracks per cylinder, block size, fragment size, cylinders
-per group, minimum free percentage, revolutions per second, bytes per inode,
-and optimization preference.
-They are intended for reproducibility and compatibility testing; ordinary use
-should omit them.
-.Ss resize grow
-.Bd -literal -offset indent
-nextufs resize grow [--force-size] <source> <size-1k-sectors>
-.Ed
-.Pp
-Grow a supported raw UFS image or supported single-slice labeled NeXT disk
-image offline.
-For labeled disk images, the requested size is the final image size.
-For raw filesystem images, the requested size is the final filesystem size.
-The target must exceed the current backing file size.
-The UFS slice must extend to the end of the labeled image.
-All disk label copies must agree on the slice boundaries and be able to
-represent the new size.
-Raw filesystems must start at byte zero.
-.Pp
-Bare numeric sizes are interpreted as 1 KiB sectors.
-Sizes may also use
-.Cm K ,
-.Cm M ,
-or
-.Cm G
-suffixes, which represent bytes.
-.Bl -tag -width Ds
-.It Fl -force-size
-Allow a target size above the NEXTSTEP/OPENSTEP compatibility ceiling.
-.El
-.Ss mkfile
-.Bd -literal -offset indent
-nextufs mkfile [--policy su|user] [--uid uid] [--gid gid] <source> <path> <contents>
-nextufs mkfile [--policy su|user] [--uid uid] [--gid gid] --unlink <source> <path>
-nextufs mkfile [--policy su|user] [--uid uid] [--gid gid] --mkdir <source> <path>
-nextufs mkfile [--policy su|user] [--uid uid] [--gid gid] --overwrite <source> <path> <contents>
-nextufs mkfile [--policy su|user] [--uid uid] [--gid gid] --append <source> <path> <contents>
-nextufs mkfile [--policy su|user] [--uid uid] [--gid gid] --rmdir <source> <path>
-nextufs mkfile [--policy su|user] [--uid uid] [--gid gid] --link <source> <source-path> <target-path>
-nextufs mkfile [--policy su|user] [--uid uid] [--gid gid] --rename <source> <source-path> <target-path>
-nextufs mkfile [--policy su|user] [--uid uid] [--gid gid] --symlink <source> <target> <link-path>
-nextufs mkfile [--policy su|user] [--uid uid] [--gid gid] --truncate <source> <path> <size>
-nextufs mkfile [--policy su|user] [--uid uid] [--gid gid] --pwrite <source> <path> <offset> <contents>
-nextufs mkfile [--policy su|user] [--uid uid] [--gid gid] --mknod <source> <path> <octal-mode> <rdev>
-nextufs mkfile [--policy su|user] [--uid uid] [--gid gid] --chmod <source> <path> <octal-mode>
-nextufs mkfile [--policy su|user] [--uid uid] [--gid gid] --chown <source> <path> <uid|keep> <gid|keep>
-nextufs mkfile [--policy su|user] [--uid uid] [--gid gid] --utimes <source> <path> <atime> <mtime>
-nextufs mkfile [--policy su|user] [--uid uid] [--gid gid] --from-file <source> <path> <host-file>
-.Ed
-.Pp
-Apply offline file and directory mutations directly to a source image.
-This command is useful for testing, recovery work, and scripted image changes.
-It modifies the source.
-.Pp
-Common
-.Cm mkfile
-options:
-.Bl -tag -width "--policy su"
-.It Fl -policy Cm su
-Use superuser-style mutation policy.
-This is the default.
-.It Fl -policy Cm user
-Use user-style mutation policy and enforce ownership and permission checks.
-If
-.Fl -uid
-or
-.Fl -gid
-is omitted, that id remains 0.
-.It Fl -uid Ar uid
-Set the uid used by
-.Cm --policy user .
-.It Fl -gid Ar gid
-Set the gid used by
-.Cm --policy user .
-.El
-.Pp
-Operations:
-.Bl -tag -width "--overwrite"
-.It Ar source path contents
-Create a regular file at
-.Ar path
-with string
-.Ar contents .
-Fails if the path already exists.
-.It Fl -unlink Ar source path
-Remove a non-directory entry.
-.It Fl -mkdir Ar source path
-Create a directory.
-.It Fl -overwrite Ar source path contents
-Replace the contents of an existing regular file with
-.Ar contents .
-.It Fl -append Ar source path contents
-Append
-.Ar contents
-to an existing regular file.
-.It Fl -rmdir Ar source path
-Remove an empty directory.
-.It Fl -link Ar source source-path target-path
-Create a hard link from
-.Ar target-path
-to
-.Ar source-path .
-.It Fl -rename Ar source source-path target-path
-Rename or move
-.Ar source-path
-to
-.Ar target-path .
-.It Fl -symlink Ar source target link-path
-Create a symbolic link at
-.Ar link-path
-whose target string is
-.Ar target .
-.It Fl -truncate Ar source path size
-Resize an existing regular file to
+the following optional arguments may follow
 .Ar size
-bytes.
-.It Fl -pwrite Ar source path offset contents
-Write
-.Ar contents
-to an existing regular file starting at byte
-.Ar offset .
-.It Fl -mknod Ar source path octal-mode rdev
-Create a special node with mode
-.Ar octal-mode
-and device value
-.Ar rdev .
-.It Fl -chmod Ar source path octal-mode
-Change the mode bits of
-.Ar path .
-.It Fl -chown Ar source path uid|keep gid|keep
-Change owner and group.
+in the order shown.
+Omit trailing arguments to use their defaults.
+.Bl -tag -width "minfree" -compact
+.It Ar nsect
+Sectors per track (32).
+.It Ar ntrak
+Tracks per cylinder (16).
+.It Ar bsize
+Block size in bytes, 4096 or 8192 (default 8192).
+.It Ar fsize
+Fragment size in bytes, a power of two from 1024 to
+.Ar bsize
+(1024).
+.It Ar cpg
+Cylinders per group (0 selects automatically).
+.It Ar minfree
+Percentage reserved for the superuser (10).
+.It Ar rps
+Revolutions per second (60).
+.It Ar nbpi
+Requested bytes per inode (2048).
+.It Ar opt
+Optimize for time
+.Pq Cm t , No default
+or space
+.Pq Cm s .
+.El
+.Ss resize grow
+Grow an unmounted image to
+.Ar size .
+Specify the final length of the entire file, including the disk label
+if present.
+It must exceed the current file length.
+Use
+.Fl -force-size
+to exceed the limit in
+.Sx IMAGE SIZES .
+.Pp
+A raw filesystem must start at byte zero.
+A labeled disk must have a single
+.Cm 4.3BSD
+root partition extending to the end of the file.
+All label copies must agree on the partition boundaries and be able to
+represent the new size.
+The enlarged partition must end on a fragment boundary and leave room
+for the metadata of each new cylinder group.
+Partial cylinder groups are allowed.
+Shrinking is unsupported.
+.Ss mkfile
+Change a file or directory without mounting the image.
+Use absolute paths inside the image.
+Intermediate symbolic links are followed.
+Operations on the final component act on the entry itself.
+.Pp
+Place credential options before the operation.
+.Fl -policy Cm su
+(the default) bypasses image permission checks and creates files as UID 0.
+.Fl -policy Cm user
+checks permissions as the user and group specified with
+.Fl -uid
+and
+.Fl -gid .
+Each ID defaults to zero and must be in the range 0 to 32767.
+New entries inherit the parent directory's group.
+.Pp
+Choose one of the following forms.
+.Ar text
+is a single argument written without a trailing newline.
+.Bl -tag -width Ds
+.It Ar image path text
+Create a regular file with mode 0644.
+Fail if the name already exists.
+.It Fl -from-file Ar image path host-file
+Create a new regular file with mode 0644 using the contents of
+.Ar host-file .
+The input must be seekable and is read into memory in full.
+.It Fl -overwrite Ar image path text
+Replace the contents of an existing regular file.
+.It Fl -append Ar image path text
+Append to an existing regular file.
+.It Fl -pwrite Ar image path offset text
+Write to an existing regular file starting at byte
+.Ar offset ,
+extending it if necessary.
+.It Fl -truncate Ar image path length
+Set the length of an existing regular file in bytes.
+An extended region reads as zeros.
+.It Fl -mkdir Ar image path
+Create a directory with mode 0777.
+.It Fl -rmdir Ar image path
+Remove an empty directory.
+.It Fl -unlink Ar image path
+Remove a non-directory entry.
+.It Fl -link Ar image oldpath newpath
+Create a hard link to a non-directory.
+.It Fl -symlink Ar image target linkpath
+Create a symbolic link at
+.Ar linkpath
+containing the literal string
+.Ar target .
+.It Fl -rename Ar image oldpath newpath
+Move or rename an entry.
+An existing destination can be replaced if both entries are
+non-directories or both are directories and the destination is empty.
+.It Fl -mknod Ar image path mode rdev
+Create an empty regular file, FIFO, character device, block device or socket.
+Include the file type in the octal
+.Ar mode .
+Supply the device number for a device, zero otherwise.
+For example, use
+.Cm 010644 0
+for a FIFO with permissions 0644.
+.It Fl -chmod Ar image path mode
+Set the octal permission and special mode bits.
+.It Fl -chown Ar image path uid gid
+Change ownership.
 Use
 .Cm keep
 or
-.Cm -1
-for either field to leave it unchanged.
-.It Fl -utimes Ar source path atime mtime
-Set access and modification timestamps.
-Times are integer Unix timestamps.
-.It Fl -from-file Ar source path host-file
-Create a regular file at
-.Ar path
-using bytes read from
-.Ar host-file .
+.Cm \-1
+for either ID to leave it unchanged.
+.It Fl -utimes Ar image path atime mtime
+Set the access and modification times in whole seconds since the Unix epoch
+(0 to 4294967295).
 .El
-.Sh SOURCE TYPES
-.Bl -tag -width Ds
-.It Raw UFS filesystem image
-The UFS filesystem begins at byte zero.
-.It Labeled NeXT disk image
-The source contains a NeXT disk label and a UFS slice.
-.It Standalone VDI
-A supported VirtualBox VDI image.
-.It VDI chain
-A VirtualBox differencing chain.
-Pass the current head image.
-.Nm
-resolves parent images by UUID through the shared VDI source backend.
-.El
-.Sh SIZE VALUES
-Size arguments accept positive integers.
-The suffixes
+.Pp
+Regular files can hold at most 2147483647 bytes including sparse holes.
+Lengths and offsets take integer byte counts without size suffixes.
+.Sh IMAGE SIZES
+For
+.Cm mkimg
+and
+.Cm resize grow ,
+.Ar size
+is a positive decimal integer.
+Bare numbers count 1024-byte sectors.
+The case-insensitive suffixes
 .Cm K ,
-.Cm M ,
+.Cm M
 and
 .Cm G
-mean KiB, MiB, and GiB byte quantities.
+mean KiB, MiB and GiB respectively.
+For example,
+.Cm 65536 ,
+.Cm 65536K
+and
+.Cm 64M
+specify the same size.
 .Pp
-Bare numbers are command-specific:
-.Bl -bullet
-.It
-.Cm mkimg
-1 KiB sectors.
-.It
-.Cm resize grow :
-1 KiB sectors.
-.El
-.Pp
-The default NEXTSTEP/OPENSTEP compatibility ceiling is 4294836224 bytes,
-or 4194176 1 KiB sectors.
-Commands that create or grow images refuse larger sizes unless
+The NEXTSTEP and OPENSTEP compatibility limit is 4294836224 bytes
+(4194176 KiB, or 128 KiB short of 4 GiB).
 .Fl -force-size
-is supplied.
-.Sh SAFETY
-.Bl -bullet
-.It
-.Cm info ,
-.Cm browse ,
-and
-.Cm fsck -n
-are intended to be non-mutating.
-.It
-.Cm fsck -y ,
-writable FUSE mounts,
-.Cm resize grow ,
-and
-.Cm mkfile
-modify the source.
-.It
-Work on a copy before repairing, resizing, or mutating an image that matters.
-.It
-For VDI chains, writes go through the chain head.
-Passing a base image or older snapshot is not equivalent to modifying the
-current VM state.
-.It
+lifts this limit but leaves format and geometry checks in effect.
+.Sh IMAGE FORMATS
+Plain files may contain a raw UFS filesystem or a NeXT disk label.
+.Nm
+prefers the root partition named by the label.
+If that entry is absent, it looks for the first
+.Cm 4.3BSD
+partition.
+.Pp
+The following containers can hold either layout.
+Both support chains of up to 32 files, counting the base.
+Neither
 .Cm mkimg
-refuses to overwrite existing targets unless
-.Fl -force-overwrite
-is supplied.
+nor
+.Cm resize grow
+creates or resizes a container.
+.Bl -tag -width "QCOW2"
+.It VDI
+Dynamic and differencing VDI 1.1 images.
+For each parent UUID,
+.Nm
+searches non-hidden files ending in
+.Pa .vdi
+in the child's directory and the directory above it.
+Use an absolute path to ensure both directories can be searched.
+Missing or ambiguous parents prevent opening the image.
+.It QCOW2
+Version 2 or 3 images with standard L2 tables, 16-bit reference counts
+and cluster sizes from 512 bytes to 2 MiB.
+Backing files may be raw or QCOW2.
+Relative backing paths start in the child's directory.
+.Pp
+Compressed clusters, encryption, internal snapshots, extended L2 tables,
+external data files, lazy refcounts and images marked dirty or corrupt
+are unsupported.
+After an interrupted write, check the container separately.
+.Cm fsck
+repairs only the UFS filesystem.
+.El
+.Sh EXIT STATUS
+Zero indicates success.
+Most commands return 1 on failure and 2 for invalid usage.
+Some argument errors return 1.
+.Cm mount
+returns 2 when built without FUSE and otherwise may return a FUSE status.
+.Pp
+For
+.Cm fsck ,
+the status is the bitwise OR of the results for all images.
+.Bl -tag -width Ds -compact
+.It 0
+Check completed successfully, possibly after repairs,
+or a clean filesystem was skipped with
+.Fl p .
+.It 4
+A mounted filesystem was modified (Linux device checks only).
+.It 8
+A repair was declined, an inconsistency required manual intervention,
+or the check failed.
+.It 12
+Interrupted by SIGINT.
 .El
 .Sh EXAMPLES
-Show source and filesystem information:
+Extract one file from an OPENSTEP CD image.
 .Bd -literal -offset indent
-nextufs info disk.img
-nextufs info --json disk.img
+nextufs browse --raw openstep.iso /etc/hosts > hosts
 .Ed
 .Pp
-Browse a file without mounting:
+Create a labeled disk, import a file and check the result.
 .Bd -literal -offset indent
-nextufs browse disk.img /etc/passwd
+nextufs mkimg --label Work work.img 64M
+nextufs mkfile --mkdir work.img /docs
+nextufs mkfile --from-file work.img /docs/notes notes.txt
+nextufs fsck -n work.img
 .Ed
 .Pp
-Mount read-only:
+Mount a copy for editing as image user 501 with primary group 20.
 .Bd -literal -offset indent
-mkdir -p /tmp/nextufs-mnt
-nextufs mount disk.img /tmp/nextufs-mnt
+mkdir mnt
+nextufs mount copy.img mnt -o rw,mode=user,uid=501,gid=20
 .Ed
-.Pp
-Mount read-write with superuser-style policy:
-.Bd -literal -offset indent
-nextufs mount disk.img /tmp/nextufs-mnt -o rw,mode=su
-.Ed
-.Pp
-Check without modifying:
-.Bd -literal -offset indent
-nextufs fsck -n disk.img
-.Ed
-.Pp
-Repair a copied image:
-.Bd -literal -offset indent
-cp disk.img disk-repair.img
-nextufs fsck -y disk-repair.img
-.Ed
-.Pp
-Create a labeled 256 MiB NeXT disk image:
-.Bd -literal -offset indent
-nextufs mkimg nextufs.img 256M
-.Ed
-.Pp
-Create a raw UFS image:
-.Bd -literal -offset indent
-nextufs mkimg --raw nextufs.raw 256M
-.Ed
-.Pp
-Create a file offline:
-.Bd -literal -offset indent
-nextufs mkfile disk.img /private/tmp/example "hello"
-.Ed
-.Pp
-Trace a VDI chain:
-.Bd -literal -offset indent
-tools/vdi_chain.py trace "/path/to/VM/Snapshots/{uuid}.vdi"
-.Ed
-.Sh EXIT STATUS
-.Ex -std
-.Pp
-Command usage errors generally return 2.
-Runtime failures generally return 1.
-.Sh FILES
-.Bl -tag -width "tools/vdi_chain.py"
-.It Pa tools/vdi_chain.py
-Utility for scanning and tracing VirtualBox VDI parent/child chains.
-.It Pa tests/fsck/
-Reproducible fsck corruption fixtures and repair tests.
-.El
 .Sh SEE ALSO
-.Xr fsck 8 ,
-.Xr mount 8 ,
 .Xr fusermount3 1 ,
 .Xr umount 8
-.Sh BUGS
-Shrinking filesystems is not implemented.
+.Sh CAVEATS
+Readers and backing files use shared advisory locks.
+Writers hold an exclusive lock on the named image.
+Conflicting lock requests fail immediately.
+Other programs may ignore the locks.
 .Pp
-.Cm resize grow
-supports raw images and supported single-slice labeled disk images.
-.Pp
-Some low-level
-.Cm mkimg --raw
-geometry arguments are exposed for reproducibility and compatibility testing
-rather than normal day-to-day image creation.
-
-.Sh WRITE OWNERSHIP
-Writable opens hold an exclusive advisory lock on the image head; read-only
-opens and backing files hold shared locks. Conflicting nextufs operations fail.
-FUSE callbacks are serialized and writable mounts retain one image session.
-Other software must also honor these locks; stop a VM before editing its images.
-.Pp
-File mutations attempt rollback on returned errors. If rollback fails, a mounted
-writer refuses further operations until unmounted. This is not a durable journal
-or a guarantee against power loss. Resize can commit cylinder-summary evacuation
-before a later growth failure. Work on a copy of valuable images.
-.Sh JSON FILENAMES
-Browse JSON includes a UTF-8 display name and a
-.Cm name_bytes_hex
-field containing the original filename bytes in hexadecimal. Invalid UTF-8 bytes
-are replaced only in the display name.
+File edits use temporary storage to undo a failed operation.
+This does not protect against a crash or power loss.
+If rollback fails, a writable mount refuses further changes.
+Unmount it and check a copy of the image.
+A failed resize may leave data relocated to make room for cylinder
+summaries.
+Formatting and filesystem repairs can leave partial changes on failure.

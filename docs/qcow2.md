@@ -1,63 +1,75 @@
-# QCOW2 sources
+# QCOW2 disks and backing files
 
-Use existing image commands directly on a QCOW2 file or its current chain head:
-
-```sh
-nextufs info --json /path/to/head.qcow2
-nextufs browse --raw /path/to/head.qcow2 /etc/passwd > passwd
-nextufs fsck -n /path/to/head.qcow2
-nextufs mkfile /path/to/head.qcow2 /example "hello"
-```
-
-Use the read-only chain helper to locate heads and inspect backing relationships:
+`nextufs` reads and writes QCOW2 v2 and v3 images without QEMU. Shut down
+the VM, then pass the file that contains the current changes to `nextufs`.
+In a chain, that's the last overlay, also called the head.
 
 ```sh
-tools/qcow2_chain.py scan /path/to/images
-tools/qcow2_chain.py trace /path/to/head.qcow2
-tools/qcow2_chain.py scan --json /path/to/images
+nextufs info vm/current.qcow2
+nextufs browse vm/current.qcow2 /etc
+nextufs fsck -n vm/current.qcow2
 ```
 
-The helper reads headers directly without QEMU. `scan` finds QCOW2 files by magic
-and reports malformed files with QCOW extensions; referenced parents outside the
-scanned directory are included. `trace` prints the chain from base to the selected
-file. Reports show bases, intermediates, heads, branches, sizes, backing formats,
-and header features rejected by nextufs. Roles describe discovered relationships;
-files outside the scan may contain additional children.
+## Check the chain
 
-JSON output contains `images`, `errors`, `scope`, and `validation`. Sizes are
-bytes; `physical_size` is the host file length, rather than allocated disk space.
-Missing parents,
-cycles, malformed headers, and chains exceeding 32 files produce status 1 with
-partial results. Unsupported header features are informational notes. This helper
-does not check mapping tables, compressed clusters, refcounts, or UFS integrity.
+The Python helper in the source tree reads headers without changing the
+images. Use `scan` to see branches under a directory and `trace` to follow
+one overlay back to its base.
 
-QCOW2 support is native and works in both FUSE and offline builds. QEMU is needed
-only to run the interoperability tests. Supported images use QCOW2 v2/v3,
-standard L2 tables, 512-byte through 2 MiB clusters, and 16-bit refcounts.
-Sparse, preallocated, zero-cluster, and external backing-chain images are
-supported. Backing files may be raw or QCOW2; relative names resolve from the
-child image's directory. Declared backing formats are honored, and otherwise
-the format is detected from contents. Chain depth is limited to 32 files.
+```sh
+tools/qcow2_chain.py scan vm
+tools/qcow2_chain.py trace vm/current.qcow2
+tools/qcow2_chain.py trace --json vm/current.qcow2
+```
 
-Writes affect only the selected head; parents remain read-only. Use images that
-are not in use by a running VM or another writer. Work on a copy when repairing
-or mutating an image that matters. New allocations append to the container;
-freed host clusters are not reused or compacted.
+`trace` prints the base first and the selected image last. A parent can be
+outside the scanned directory. A file shown as a head may have children
+elsewhere, so confirm which branch the VM uses before writing.
 
-Compressed clusters, encryption, internal snapshots, extended L2 tables,
-external data files, lazy refcounts, dirty/corrupt images, and unsupported
-feature flags are rejected. QCOW2 metadata repair is outside nextufs: UFS fsck
-repairs the guest filesystem only. Interrupted v3 updates remain marked dirty;
-container recovery requires a QCOW2-aware tool. Version 2 has no dirty flag, so
-check its container after interrupted writes. UFS mutations attempt operation-local rollback on returned errors, but are not
-crash-atomic; see [write failure handling](writes.md).
+The JSON report contains `images`, `errors`, `scope` and `validation`.
+`physical_size` is the host file length in bytes, including holes.
+`virtual_size` is the disk size seen by the guest. Missing parents, cycles,
+malformed headers and chains longer than 32 files give exit status 1 and a
+partial report. Check `nextufs_header_issues` even on success. The helper
+can flag unsupported features but can't detect compressed clusters or
+validate mapping tables, reference counts or UFS.
 
-Metadata processing is bounded: L1 tables may occupy at most 32 MiB, refcount
-tables at most 8 MiB, and the physical file may cover at most 16,777,216 clusters.
-Unsupported or inconsistent images fail before mutation. `info` reports
-`source_format` (`raw`, `vdi`, or `qcow2`) separately from `source_kind`, and
-separates the head's physical file size from its virtual disk size.
+## Make a working copy
 
-QCOW2 creation and resize are not supported. Use QEMU to create/convert a
-container; `mkimg` continues to create raw or labeled images, and `resize grow`
-rejects container sources.
+Writes go to the file you name. Backing files are opened read-only. A
+copy of the head still depends on those files. Relative backing paths
+resolve from each child's directory, so moving an overlay can break the
+chain or select a different parent.
+
+If you have QEMU, you can flatten the chain to a new, independent disk
+image before [repair or growth](writes.md). Choose an unused output path.
+
+```sh
+qemu-img convert -f qcow2 -O raw vm/current.qcow2 copy.img
+nextufs info copy.img
+nextufs fsck -n copy.img
+```
+
+The copy retains any NeXT disk label. You can use `resize grow` on a
+supported raw or labeled copy. It can't grow a QCOW2 file directly.
+
+## Format limits
+
+- Backing files may be raw or QCOW2. `nextufs` uses the declared backing
+  format when present and otherwise inspects the file. The 32-file limit
+  includes the base.
+- Both versions need standard L2 entries, 16-bit reference counts and
+  clusters from 512 bytes to 2 MiB. Sparse images, preallocation and zero
+  clusters are supported.
+- `nextufs` rejects compressed clusters, encryption, internal snapshots,
+  extended L2 entries, external data files and persistent bitmaps. All v3
+  feature bitmaps must be zero. This excludes lazy refcounts and images
+  marked dirty or corrupt.
+- L1 tables may occupy up to 32 MiB and refcount tables up to 8 MiB. The
+  host file may span at most 16,777,216 clusters. New allocations append
+  to the file. Deleting a guest file won't compact the container.
+
+After an interrupted write, check the container with a QCOW2 tool such as
+`qemu-img check vm/current.qcow2` before checking the guest filesystem.
+Version 3 has a dirty flag for outstanding writes. Version 2 has no such
+flag. `nextufs fsck` can repair UFS only.

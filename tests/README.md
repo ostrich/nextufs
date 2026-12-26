@@ -1,160 +1,102 @@
-# Tests
+# Running the tests
 
-Make builds the programs; `tests/run.py` selects and runs tests. The runner uses
-Python's standard library. Existing focused shell tests and C probes remain
-executable tests, not a second build system.
+Run `make test` from the top of the checkout. It builds `nextufs` and the
+helpers it needs, then runs the default cases on generated images. This
+covers the build, C API, CLI, file operations, resize, checker, VDI and
+Python tools. It needs no VM, OS image or working mount.
 
-## Commands
+To build and test without libfuse3, use `make WITH_FUSE=0 test`. That's
+the default build on macOS. Repeat the same `WITH_FUSE` value on later
+Make commands. Builds use separate directories for each mode, and
+`./nextufs` points to the last one selected.
 
-| Command | Scope | Extra requirements |
+## Choose a suite
+
+| Command | What it runs | Additional requirements |
 | --- | --- | --- |
-| `make test` | Incremental builds, API, CLI, filesystem mutations, generated VDI chains, fsck corpus, helper and runner tests | Python 3, Bash, ordinary build tools |
-| `make test-fsck` | Image layouts, filename validation, detection and repair corpus | Same as `test` |
-| `make test-vdi` | VDI boundaries, chains, rejection, allocation faults, QEMU interoperability, helper and mounted operations | FUSE build and QEMU tools; Linux FUSE or macFUSE |
-| `make test-qcow2` | QCOW2 reads, writes, COW, version/cluster matrix, rejection and injected failures | `qemu-img`, `qemu-io` |
-| `make test-fuse` | Mount lifecycle, credentials, concurrent clients, raw/VDI/QCOW2 native mutations, readback and stress | FUSE build and QEMU tools; Linux FUSE or macFUSE |
-| `make test-stress` | Seeded offline and batch campaigns | Ordinary build tools |
-| `make test-image TEST_IMAGE=/path/to/image` | OPENSTEP content/API compatibility and mutation stress on a copy | Supplied OPENSTEP installation image |
-| `make test-all` | All generated-fixture groups above; excludes supplied-image tests | FUSE and QEMU requirements |
-| `make test-sanitize` | Complete CLI and helpers under fatal ASan/UBSan; all generated groups | Sanitizer support, FUSE and QEMU |
-| `make WITH_FUSE=0 test-sanitize TEST_ARGS=default` | Whole-utility offline sanitizer suite | Sanitizer support |
-| `make test-qcow2-sanitize` | QCOW2 group with an ASan/UBSan byte-I/O probe | GCC/Clang sanitizer support and QEMU |
-| `make test-qcow2-coverage` | QCOW2 group with gcov instrumentation of `qcow2.c` | GCC, gcov and QEMU |
-| `make test-list` | List all generated-fixture cases | Python 3 only |
+| `make test-list` | List the generated cases without running them | Python 3 |
+| `make test-fsck` | [Check and repair tests](fsck/README.md) including the corruption corpus | Run `make test-tools` first |
+| `make test-stress` | Seeded offline operations and batch runs | None |
+| `make test-qcow2` | [QCOW2](qcow2/README.md) reads, writes, copy-on-write, repair and failure tests | QEMU tools |
+| `make test-vdi` | [VDI](vdi/README.md) chains, repairs, interoperability, failures and mounted writes | QEMU tools and FUSE |
+| `make test-fuse` | Real mounts, permissions, concurrent clients, readback and stress | QEMU tools and FUSE |
+| `make test-all` | All generated cases, including stress and mounts | QEMU tools and FUSE |
 
-Explicitly requested groups fail preflight if prerequisites are missing. There
-is no successful whole-group skip for unavailable QEMU or FUSE. The separate
-chain-helper unit tests include one optional QEMU check, which unittest may skip
-when running the ordinary suite without QEMU; its header-only tests still run.
+QEMU cases need both `qemu-img` and `qemu-io`. FUSE cases need
+`WITH_FUSE=1` and either `fusermount3` with access to `/dev/fuse` on Linux
+or macFUSE with FSKit and `umount` on macOS. See [mount setup](../docs/mount.md).
+The runner checks these requirements before starting the selected cases.
+Without QEMU, one optional comparison inside the default Python unit tests
+can be skipped.
 
-`make WITH_FUSE=0 test` exercises the offline build, including the unavailable
-mount command contract. Ordinary tests do not require mounting, QEMU or an OS
-image, even when the program is built with FUSE support.
-On macOS, `make` defaults to the offline build and `make test` runs the same
-generated default suite. macFUSE with libfuse3 is needed to compile and run
-mount tests. The Mac FUSE test helpers use `umount` with a `diskutil` fallback.
-On macOS FSKit, mounted tests expect safe rejection of hard-link creation,
-mutations to existing hardlinked files, overwrite renames, unlinking an open
-file and FIFO creation.
-The stress harness ignores macOS-generated
-`._` AppleDouble sidecars while checking all modeled files and running fsck.
+## Reproduce one failure
 
-For individual cases, build once and invoke the runner directly:
+Build the helpers once. Then pass case names, groups or quoted shell
+patterns to [the runner](run.py). Overlapping selections run each case once.
 
 ```sh
 make test-tools
-python3 -B tests/run.py --list
-python3 -B tests/run.py filesystem/truncate
-python3 -B tests/run.py 'filesystem/*' fsck
-python3 -B tests/run.py qcow2 --probe /absolute/path/to/instrumented-probe
-python3 -B tests/run.py default --bin-dir build/tests/fuse-0 --nextufs build/bin/fuse-0/nextufs
+python3 -B tests/run.py --list fsck
+python3 -B tests/run.py --keep fsck/corpus/dup-block
+python3 -B tests/run.py 'filesystem/*' cli/browse
 ```
 
-Groups and glob selections are deduplicated. `--list all` lists every generated
-case; `--list image` lists supplied-image cases. `TEST_ARGS='--keep'` passes runner
-options through a Make target. `NEXTUFS` or `--nextufs` selects a different built
-command; `--bin-dir` selects the corresponding test programs. Programs and libraries
-are separated by build mode; the root `nextufs` symlink selects the last built mode. Build mode changes
-must finish before running tests; do not rebuild a shared executable while
-another test run is using it.
+Those runner commands assume the FUSE build. For the offline build,
+select both the command and its matching helpers explicitly.
 
-## Artifacts and failure handling
+```sh
+make WITH_FUSE=0 test-tools
+python3 -B tests/run.py --nextufs build/bin/fuse-0/nextufs \
+    --bin-dir build/tests/fuse-0 --keep filesystem/truncate
+```
 
-Each invocation creates `.scratch/tests/run-*/` and gives each case its own
-working directory and `TMPDIR`. Successful case directories are removed by
-default. Failures retain images, inputs, command/output logs and `results.json`;
-`--keep` retains successes too. The runner reports pass/fail counts for executable
-cases; nested unittest counts are in that case's log. A case has a bounded timeout
-(`--timeout`, seconds). Assertion failures, crashes and timeouts fail the run.
+A failed run prints the path to `.scratch/tests/run-*/`. Start with
+`results.json` for per-case exit codes and elapsed times, then open the
+case's `output.log` for the command and combined output. For example,
+`fsck/corpus/dup-block` writes under `fsck-corpus-dup-block/`. Mount tests
+also record `mount.log` when using the Python mount helper.
 
-FUSE helpers create a fresh mountpoint, wait for an observable mount, and unmount
-and reap their own process even when an assertion fails. No test unmounts a fixed
-shared `/tmp` location. The C stress program also uses a unique mountpoint under
-the case's `TMPDIR`. It unmounts before checking the backing image, then mounts
-again for the next operation, respecting exclusive ownership. Native FUSE cases
-also run concurrent clients and many operations within one persistent mount. `fuse/cleanup` deliberately fails an assertion to exercise
-cleanup, and the runner unit tests check failed comparisons and crashed commands.
+Each case gets a private directory and `TMPDIR`. The runner removes
+successful cases unless you use `--keep` or `make test TEST_ARGS=--keep`.
+`--work-root` changes the parent directory. `--timeout` sets the outer
+time limit in seconds per case (default 1800). Some commands have shorter
+limits of their own. Counts in the summary refer to cases. Look in the log
+for the individual assertions and Python unit tests.
 
-The fsck corpus is regenerated for every run from the committed case list and
-corruption tool. Each case must be detected with status 8 without modifying the
-image, repaired with status 0, and rechecked clean with status 0. An independent
-raw reader verifies file contents, recovery paths, link counts and allocation
-maps; repeated repair must converge. Each `fsck/corpus/<case>` is selectable.
-The matrix adds geometry, orphan trees, full recovery directories, preen policy
-and I/O failures; `vdi/repair` and `qcow2/repair` cover differencing children.
-Diagnostic text alone never establishes success. Optional reference-comparison tools live under
-[fsck/lab](fsck/README.md); they are not prerequisites of the regression suite.
+## Test an installed OPENSTEP system
 
-Instrumentation runs keep their binaries and reports under
-`.scratch/instrumentation/`. `test-sanitize` instruments the entire utility,
-including mutations, resize, formatter and fsck, plus the C helpers. Its builds
-are isolated and do not replace the root executable symlink. Give group names
-with `TEST_ARGS`, for example `TEST_ARGS='default fuse stress'`.
-The extraction address-space limit is exercised in the normal suite; sanitizer
-runs retain the byte comparison but omit that limit because ASan reserves a large
-virtual shadow mapping. Expected failing commands are still checked for sanitizer
-diagnostics.
+```sh
+make test-image TEST_IMAGE=/path/to/openstep.img
+```
 
-`test-qcow2-sanitize` is the narrower byte-I/O probe check: it instruments all
-`src/core/*.c`, while its CLI/fsck subprocesses use the normal binary. UBSan findings are fatal. Before
-running the suite, the sanitizer command verifies that an intentional overflow
-fails and that the command helper propagates that failure; its diagnostic is
-retained as `sanitizer-gate.log`. Coverage instruments
-`src/core/qcow2.c` in the probe, and writes `coverage.txt` and gcov output. Neither
-command replaces the normal binary. See the [QCOW2 coverage review](qcow2/README.md)
-for what these measurements establish and the remaining coverage gaps.
+This target expects a labeled OPENSTEP system disk. The read test looks
+for `/etc` as a symlink to `private/etc`, checks the start of `/etc/passwd`
+and reads through indirect blocks in `/mach_kernel`. The stress test
+copies the disk into its work directory and writes under `/private/tmp`
+on that copy. Use a standalone file since the copy won't include parents
+of a snapshot chain.
 
-The `vdi` selector includes all VDI-specific cases plus shared raw/VDI fault
-injection and `fuse/native-vdi`. Use `make test-vdi`, or
-`make test-sanitize TEST_ARGS=vdi` for the same selection under fatal ASan/UBSan.
-`make test` retains the self-contained VDI cases and helper tests without requiring
-QEMU or FUSE. See [VDI coverage](vdi/README.md) for the oracle and scope of each case.
+To run only the read test after `make test-tools` with FUSE enabled, use
+`python3 -B tests/run.py image/read --image /path/to/openstep.img`.
 
-## Layout and migration
+## Sanitizers and coverage
 
-- `build/`: real incremental builds, transitive header dependencies, flags and version provenance.
-- `vdi/`: generated chains, malformed tables, cycles and depth limits.
-- `api/`: C API tests and generated API fixture.
-- `cli/`: command contracts, browsing/extraction and formatting.
-- `filesystem/`: mutation scenarios, allocation geometry, growth and failure handling.
-- `fsck/`: corruption cases, generator, image tests and optional comparison lab.
-- `qcow2/`: container probes and interoperability tests.
-- `fuse/`: mount lifecycle and native filesystem operations; mutation readback shares the filesystem scenarios.
-- `stress/`: C model-based stress program and bounded campaigns.
-- `compatibility/`: tests that intentionally depend on a supplied OS installation.
-- `tools/`: unit tests for the chain helper and runner.
-- `support.py`: shared command, fixture, integrity and mount helpers.
+```sh
+make WITH_FUSE=1 test-sanitize
+make WITH_FUSE=0 test-sanitize TEST_ARGS=default
+make test-sanitize TEST_ARGS='cli filesystem'
+```
 
-The former `tests/nextufs/` directory and inline Make recipes are replaced by
-these groups. Scenario mapping:
+`test-sanitize` builds the command and C helpers with AddressSanitizer
+and UndefinedBehaviorSanitizer. By default it selects all generated cases.
+`WITH_FUSE=0` removes mount cases but still selects QEMU tests unless
+you specify a group such as `default`.
 
-| Previous target | Replacement case/group |
-| --- | --- |
-| `test-nextufs` | `default`; original OS-content assumptions are in `image/read` |
-| `test-cli-contract`, `test-browse`, `test-mkimg` | `cli/contract`, `cli/browse`, `cli/mkimg` |
-| `test-resize`, `test-fragments` | `filesystem/resize`, `filesystem/fragments` |
-| `test-write`, `test-write-big`, `test-write-grow` | `filesystem/write`, `filesystem/file-import`, `filesystem/directory-growth` |
-| `test-unlink`, `test-mkdir`, `test-rewrite`, `test-rmdir` | Corresponding `filesystem/` cases |
-| `test-link-symlink`, `test-meta` | `filesystem/links`, `filesystem/metadata` |
-| `test-rename`, `test-truncate`, `test-special`, `test-permissions`, `test-failure` | Corresponding `filesystem/` cases |
-| Mounted checks inside mutation recipes | `fuse/readback-*` on generated images |
-| `test-fuse-write`, old `test_fuse.sh` | `fuse/write`, `fuse/read` |
-| `test-stress`, `test-stress-batch` | `stress/offline`, `stress/batch` |
-| `test-stress-base`, `test-stress-fuse` | `image/stress`, `fuse/stress` |
-| `test-fsck-images`, `repair-smoke`, `repair-repair-all` | `fsck/images`, `fsck/corpus` (also in the default suite) |
-| `test-qcow2-chain` | `tools/unit` |
-| `repair-tools`, `repair-corpus`, `repair-lab` | `make test-tools`; optional `tests/fsck/lab/` scripts |
+The builds, logs and retained images live under `.scratch/instrumentation/`.
+Expect a deliberate overflow in `sanitizer-gate.log`. The harness checks
+that UBSan stops the faulty program and that the command runner detects
+the failure. Sanitized extraction still compares every byte but omits
+the normal address-space limit because of ASan's shadow mapping.
 
-Tests of general mutations now use generated images and compare actual bytes,
-metadata and filesystem integrity. Installed-image directory sizes and hardcoded
-slice offsets are no longer used as proxies for correctness. API fixtures include
-a synthetic passwd file, symlink and large kernel-named payload to preserve the
-original path traversal and indirect-read scenarios without distributing OS data.
-
-The `filesystem/ufs-compat` case covers the kernel-comparison regressions:
-selected backup validation/recovery, malformed directory records, formatter
-preflight, inode reuse and link limits, sparse growth and size boundaries,
-cross-group inode allocation, indirect directories, reserved space, and dirty
-state after writer termination. `fuse/permissions` checks retained descriptor
-rights and Linux block-count units. These are host-side compatibility checks,
-not a claim that repaired images have been boot-tested in a NeXT guest.
+For the narrower `test-qcow2-sanitize` and `test-qcow2-coverage` targets,
+see [instrumenting the QCOW2 probe](qcow2/README.md#instrument-the-probe).
