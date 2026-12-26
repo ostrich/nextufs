@@ -51,6 +51,25 @@ with mounted(disk, work, compact_options=sys.platform == 'darwin') as mount:
             assert error.errno == errno.ENOTSUP
         else:
             raise AssertionError('FSKit overwrote an existing destination')
+        with replacement.open('rb', buffering=0) as opened_destination:
+            try:
+                renamed.rename(replacement)
+            except OSError as error:
+                assert error.errno == errno.ENOTSUP
+            else:
+                raise AssertionError('FSKit overwrote an open destination')
+            assert opened_destination.read() == b'keep'
+            assert replacement.read_bytes() == b'keep'
+        assert replacement.read_bytes() == b'keep'
+        with renamed.open('rb', buffering=0) as opened_source:
+            try:
+                renamed.unlink()
+            except OSError as error:
+                assert error.errno == errno.EBUSY
+            else:
+                raise AssertionError('FSKit unlinked an open file')
+            assert opened_source.read() == b'hello+world'
+        assert renamed.read_bytes() == b'hello+world'
         libc = ctypes.CDLL(None, use_errno=True)
         libc.renamex_np.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
         libc.renamex_np.restype = ctypes.c_int

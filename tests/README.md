@@ -34,7 +34,8 @@ On macOS, `make` defaults to the offline build and `make test` runs the same
 generated default suite. macFUSE with libfuse3 is needed to compile and run
 mount tests. The Mac FUSE test helpers use `umount` with a `diskutil` fallback.
 On macOS FSKit, mounted tests expect safe rejection of hard-link creation,
-mutations to existing hardlinked files, overwrite renames and FIFO creation.
+mutations to existing hardlinked files, overwrite renames, unlinking an open
+file and FIFO creation.
 The stress harness ignores macOS-generated
 `._` AppleDouble sidecars while checking all modeled files and running fsck.
 

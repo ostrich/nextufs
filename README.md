@@ -69,8 +69,9 @@ On macOS 26, select macFUSE's FSKit backend with
 Enable the macFUSE file system extensions under System Settings → General →
 Login Items & Extensions → File System Extensions.
 FSKit mounts reject hard-link creation, mutations to existing hardlinked files,
-and renames over an existing destination; the high-level FUSE interface cannot
-perform those safely through FSKit. Read-only access to hardlinked files works.
+renames over an existing destination, and unlinking an open file. The high-level
+FUSE interface cannot perform those safely through FSKit. Read-only access to
+hardlinked files works.
 In testing, FSKit rejected FIFO creation and reported device-node numbers as
 zero through mounted `stat`. Writable mounts may create `._` AppleDouble
 metadata files inside the image. These limitations do not affect offline image

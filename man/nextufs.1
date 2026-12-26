@@ -35,8 +35,9 @@ On macOS 26, use
 .Cm -o ro,backend=fskit
 to select the macFUSE FSKit backend.
 FSKit mounts reject hard-link creation, mutations to existing hardlinked files,
-and renames over an existing destination to avoid inconsistent hard-link
-identity and a destructive FSKit rename flag conversion.
+renames over an existing destination, and unlinking an open file to avoid
+inconsistent hard-link identity, a destructive FSKit rename flag conversion,
+and premature removal of a file still in use.
 Hardlinked files remain readable on these mounts.
 In testing, FSKit rejected FIFO creation and reported device-node numbers as
 zero through mounted stat calls.

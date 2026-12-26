@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <fuse.h>
 #include <limits.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -39,6 +40,39 @@ static int g_mount_uid_set;
 static int g_mount_gid_set;
 #ifdef __APPLE__
 static int g_mount_fskit;
+
+/* Use libfuse's option parser so escaped commas and values select the same
+ * backend here that macFUSE will actually mount. */
+static int
+nextufs_detect_fskit(int argc, char **argv)
+{
+	struct backend_option {
+		char *backend;
+	} option = {0};
+	static const struct fuse_opt opts[] = {
+		{ "backend=%s", offsetof(struct backend_option, backend), 1 },
+		FUSE_OPT_END
+	};
+	struct fuse_args args = FUSE_ARGS_INIT(0, NULL);
+	int i;
+	int rc;
+
+	if (fuse_opt_add_arg(&args, argv[0]) != 0)
+		return -ENOMEM;
+	for (i = 2; i < argc; i++) {
+		if (fuse_opt_add_arg(&args, argv[i]) != 0) {
+			fuse_opt_free_args(&args);
+			return -ENOMEM;
+		}
+	}
+	rc = fuse_opt_parse(&args, &option, opts, NULL);
+	if (rc == 0)
+		g_mount_fskit = option.backend &&
+		    strcmp(option.backend, "fskit") == 0;
+	free(option.backend);
+	fuse_opt_free_args(&args);
+	return rc == 0 ? 0 : -EINVAL;
+}
 #endif
 
 static void
@@ -137,10 +171,6 @@ nextufs_strip_mode_from_optarg(const char *optarg, char **rebuilt_out)
 	for (token = strtok_r(copy, ",", &saveptr);
 	    token != NULL;
 	    token = strtok_r(NULL, ",", &saveptr)) {
-#ifdef __APPLE__
-		if (strncmp(token, "backend=", 8) == 0)
-			g_mount_fskit = strcmp(token + 8, "fskit") == 0;
-#endif
 		if (strncmp(token, "mode=", 5) == 0) {
 			if (nextufs_parse_mode_option(token + 5) < 0) {
 				free(rebuilt);
@@ -280,7 +310,13 @@ struct open_file {
 	unsigned ino;
 	uint32_t gen;
 	int flags;
+#ifdef __APPLE__
+	struct open_file *next;
+#endif
 };
+#ifdef __APPLE__
+static struct open_file *g_open_files;
+#endif
 
 static int
 handle_node(struct fuse_file_info *fi, struct nextufs_node *node)
@@ -350,8 +386,19 @@ nextufs_reject_fskit_hardlinked_handle(struct fuse_file_info *fi)
 static int
 nextufs_release(const char *path, struct fuse_file_info *fi)
 {
+	struct open_file *handle = (void *)(uintptr_t)fi->fh;
+#ifdef __APPLE__
+	struct open_file **link = &g_open_files;
+#endif
+
 	(void)path;
-	free((void *)(uintptr_t)fi->fh);
+#ifdef __APPLE__
+	while (*link && *link != handle)
+		link = &(*link)->next;
+	if (*link)
+		*link = handle->next;
+#endif
+	free(handle);
 	fi->fh = 0;
 	return 0;
 }
@@ -415,6 +462,10 @@ nextufs_open(const char *path, struct fuse_file_info *fi)
 	handle->ino = node.inode_no;
 	handle->gen = node.inode.gen;
 	handle->flags = fi->flags;
+#ifdef __APPLE__
+	handle->next = g_open_files;
+	g_open_files = handle;
+#endif
 	fi->fh = (uint64_t)(uintptr_t)handle;
 	return 0;
 }
@@ -609,6 +660,23 @@ nextufs_unlink(const char *path)
 	rc = nextufs_reject_fskit_hardlinked_path(path, 0);
 	if (rc < 0)
 		return rc;
+#ifdef __APPLE__
+	if (g_mount_fskit) {
+		struct nextufs_node node;
+		struct open_file *handle;
+
+		/* hard_remove avoids libfuse renaming an open destination before
+		 * our rename callback. Refuse open-file unlink so its handle remains
+		 * usable until release. */
+		rc = mount_lookup(path, 0, &node);
+		if (rc < 0)
+			return rc;
+		for (handle = g_open_files; handle; handle = handle->next) {
+			if (handle->ino == node.inode_no && handle->gen == node.inode.gen)
+				return -EBUSY;
+		}
+	}
+#endif
 	rc = nextufs_fill_mutation_ctx(&ctx);
 	if (rc < 0)
 		return rc;
@@ -867,6 +935,13 @@ static void *
 nextufs_init(struct fuse_conn_info *conn, struct fuse_config *cfg)
 {
 	(void)conn;
+#ifdef __APPLE__
+	/* Without this, libfuse moves an open rename destination to a hidden
+	 * name before calling nextufs_rename. A rejected overwrite then loses
+	 * the destination when its final handle closes. */
+	if (g_mount_fskit)
+		cfg->hard_remove = 1;
+#endif
 	cfg->use_ino = 1;
 	cfg->kernel_cache = 0;
 	cfg->attr_timeout = 0;
@@ -917,7 +992,8 @@ nextufs_mount_main(int argc, char **argv)
 #ifdef __APPLE__
 		fputs("On macOS, use -o backend=fskit with macFUSE. FSKit mounts "
 		      "reject hard-link creation, mutations to existing hardlinked "
-		      "files, and destination-overwriting renames.\n",
+		      "files, destination-overwriting renames, and unlinking an "
+		      "open file.\n",
 		      stdout);
 #endif
 		return 0;
@@ -936,6 +1012,7 @@ nextufs_mount_main(int argc, char **argv)
 	g_mount_uid_set = 0;
 	g_mount_gid_set = 0;
 #ifdef __APPLE__
+	g_open_files = NULL;
 	g_mount_fskit = 0;
 #endif
 	rc = nextufs_build_fuse_args(argc, argv, &args);
@@ -944,6 +1021,14 @@ nextufs_mount_main(int argc, char **argv)
 		    rc);
 		return 1;
 	}
+#ifdef __APPLE__
+	rc = nextufs_detect_fskit(argc, argv);
+	if (rc < 0) {
+		nextufs_report_error(stderr, "mount", "parse backend option");
+		fuse_opt_free_args(&args);
+		return 1;
+	}
+#endif
 	if (realpath(argv[1], g_image_path_buf) == NULL) {
 		nextufs_report_errno(stderr, "mount", "resolve image path",
 		    argv[1], errno);
