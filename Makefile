@@ -36,11 +36,10 @@ QCOW2_PROBE = $(TEST_BIN_DIR)/qcow2-probe
 QCOW2_FAULT_BIN = $(TEST_BIN_DIR)/qcow2-fault
 QCOW2_WRAPS = -Wl,--wrap=pwrite,--wrap=pread,--wrap=fsync,--wrap=ftruncate
 ifeq ($(WITH_FUSE),1)
-ifeq ($(shell pkg-config --exists fuse3 && echo yes),)
-$(error WITH_FUSE=1 requires libfuse3 development files discoverable by pkg-config)
-endif
+ifeq ($(shell pkg-config --exists fuse3 && echo yes),yes)
 FUSE_CFLAGS := $(shell pkg-config --cflags fuse3) $(if $(filter Darwin,$(HOST_OS)),-DFUSE_DARWIN_ENABLE_EXTENSIONS=0)
 FUSE_LIBS := $(shell pkg-config --libs fuse3)
+endif
 MOUNT_SRC = src/commands/mount.c
 else
 FUSE_CFLAGS =
@@ -128,6 +127,7 @@ $(STRESS_TEST): $(STRESS_OBJ) $(LIB) $(WRITE_LIB)
 
 $(OBJ_DIR)/src/commands/mount.o: src/commands/mount.c
 	@mkdir -p $(@D)
+	@pkg-config --exists fuse3 || { echo 'WITH_FUSE=1 requires libfuse3 development files discoverable by pkg-config' >&2; exit 1; }
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(FUSE_CFLAGS) -MMD -MP -c -o $@ $<
 
 $(OBJ_DIR)/src/commands/mkimg.o: src/commands/mkimg.c

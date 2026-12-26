@@ -151,8 +151,8 @@ static int
 nextufs_strip_mode_from_optarg(const char *optarg, char **rebuilt_out)
 {
 	char *copy;
-	char *saveptr;
 	char *token;
+	char *cursor;
 	size_t out_len;
 	char *rebuilt;
 	int kept_any;
@@ -168,9 +168,22 @@ nextufs_strip_mode_from_optarg(const char *optarg, char **rebuilt_out)
 	}
 	rebuilt[0] = '\0';
 	kept_any = 0;
-	for (token = strtok_r(copy, ",", &saveptr);
-	    token != NULL;
-	    token = strtok_r(NULL, ",", &saveptr)) {
+	for (cursor = copy; *cursor != '\0'; ) {
+		char *end = cursor;
+		for (; *end != '\0'; end++) {
+			if (*end == '\\' && end[1] != '\0') {
+				end++;
+				continue;
+			}
+			if (*end == ',')
+				break;
+		}
+		int more = *end == ',';
+		*end = '\0';
+		token = cursor;
+		cursor = more ? end + 1 : end;
+		if (*token == '\0')
+			continue;
 		if (strncmp(token, "mode=", 5) == 0) {
 			if (nextufs_parse_mode_option(token + 5) < 0) {
 				free(rebuilt);
@@ -336,7 +349,8 @@ nextufs_reject_fskit_hardlinked_node(const struct nextufs_node *node)
 {
 #ifdef __APPLE__
 	/* FSKit can cache each name independently through high-level libfuse. */
-	if (g_mount_fskit && nextufs_node_is_reg(node) && node->inode.nlink > 1)
+	if (g_mount_fskit && node->inode.nlink > 1 &&
+	    !nextufs_node_is_dir(node))
 		return -ENOTSUP;
 #else
 	(void)node;

@@ -11,6 +11,8 @@ if sys.platform == 'darwin':
     tool('mkfile', disk, '/prelinked', 'preserve hard links')
     tool('mkfile', '--link', disk, '/prelinked', '/prelinked-alias')
     tool('mkfile', '--chmod', disk, '/prelinked', '0666')
+    tool('mkfile', '--symlink', disk, 'prelinked', '/linked-symlink')
+    tool('mkfile', '--link', disk, '/linked-symlink', '/linked-symlink-alias')
 with mounted(disk, work, compact_options=sys.platform == 'darwin') as mount:
     if sys.platform == 'darwin':
         def rejected(operation):
@@ -34,6 +36,12 @@ with mounted(disk, work, compact_options=sys.platform == 'darwin') as mount:
             rejected(lambda: alias.rename(mount / 'moved-hard-link'))
             rejected(alias.unlink)
             assert alias.read_bytes() == b'preserve hard links'
+        for name in ('linked-symlink', 'linked-symlink-alias'):
+            alias = mount / name
+            assert os.readlink(alias) == 'prelinked'
+            rejected(alias.unlink)
+            rejected(lambda: alias.rename(mount / 'moved-linked-symlink'))
+            assert os.readlink(alias) == 'prelinked'
     source = mount / 'file'
     source.write_bytes(b'hello')
     with source.open('ab') as stream:
@@ -120,3 +128,15 @@ if sys.platform == 'darwin':
     assert read(disk, '/prelinked') == b'preserve hard links'
     assert read(disk, '/prelinked-alias') == b'preserve hard links'
 check(disk)
+
+# An escaped comma inside an option value must not turn its suffix into rw.
+escaped_work = work / 'escaped-options'
+escaped_work.mkdir()
+with mounted(disk, escaped_work, options=r'fsname=archive\,rw') as mount:
+    try:
+        (mount / 'unexpected-write').write_bytes(b'no')
+    except OSError as error:
+        assert error.errno == errno.EROFS, error
+    else:
+        raise AssertionError('escaped option enabled a writable mount')
+tool('browse', disk, '/unexpected-write', status=1)

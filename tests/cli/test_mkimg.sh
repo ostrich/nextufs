@@ -3,6 +3,23 @@ set -euo pipefail
 NEXTUFS=${NEXTUFS:-./nextufs}
 WORK=$1
 mkdir -p "$WORK"
+
+compare_format_images()
+{
+	python3 - "$1" "$2" "$3" <<'PY'
+import pathlib
+import sys
+
+first = bytearray(pathlib.Path(sys.argv[1]).read_bytes())
+second = bytearray(pathlib.Path(sys.argv[2]).read_bytes())
+offset = int(sys.argv[3]) + 8192 + 0x20
+for image in (first, second):
+    timestamp = bytes(image[offset:offset + 4])
+    assert len(timestamp) == 4
+    image[:] = image.replace(timestamp, bytes(4))
+assert first == second, 'formatted images differ beyond creation timestamps'
+PY
+}
 rm -f "$WORK"/mkimg-raw.img "$WORK"/mkimg-labeled.img \
 	"$WORK"/mkimg-raw-full.img \
 	"$WORK"/mkimg-raw-a.img "$WORK"/mkimg-raw-b.img \
@@ -25,10 +42,10 @@ grep -F 'superblock base                0x2a000 (172032)' "$WORK"/mkimg-labeled.
 "$NEXTUFS" fsck -n "$WORK"/mkimg-raw-full.img >/dev/null
 "$NEXTUFS" mkimg --raw "$WORK"/mkimg-raw-a.img 64M >/dev/null
 "$NEXTUFS" mkimg --raw "$WORK"/mkimg-raw-b.img 64M >/dev/null
-cmp "$WORK"/mkimg-raw-a.img "$WORK"/mkimg-raw-b.img
+compare_format_images "$WORK"/mkimg-raw-a.img "$WORK"/mkimg-raw-b.img 0
 "$NEXTUFS" mkimg --label repro "$WORK"/mkimg-labeled-a.img 64M >/dev/null
 "$NEXTUFS" mkimg --label repro "$WORK"/mkimg-labeled-b.img 64M >/dev/null
-cmp "$WORK"/mkimg-labeled-a.img "$WORK"/mkimg-labeled-b.img
+compare_format_images "$WORK"/mkimg-labeled-a.img "$WORK"/mkimg-labeled-b.img 163840
 "$NEXTUFS" mkimg --raw "$WORK"/mkimg-overwrite.img 64M >/dev/null
 ! "$NEXTUFS" mkimg --raw "$WORK"/mkimg-overwrite.img 64M >/dev/null 2>"$WORK"/mkimg-overwrite.err
 grep -F 'cannot create' "$WORK"/mkimg-overwrite.err >/dev/null

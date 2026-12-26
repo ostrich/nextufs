@@ -46,18 +46,28 @@ def main():
     compiler = shlex.split(os.environ.get('CC', 'cc'))
     common = [*compiler, '-I' + str(ROOT / 'include'), '-I' + str(ROOT / 'src'),
               '-g', '-std=gnu99']
-    sources = [ROOT / 'tests/qcow2/backend_probe.c', ROOT / 'tests/qcow2/io_faults.c']
+    probe = ROOT / 'tests/qcow2/backend_probe.c'
+    faults = ROOT / 'tests/qcow2/io_faults.c'
+    if sys.platform == 'darwin':
+        fault_library = work / 'libnextufs_faults.dylib'
+        subprocess.run([*common, '-dynamiclib',
+                        '-Wl,-install_name,@rpath/libnextufs_faults.dylib',
+                        '-o', fault_library, faults], check=True)
+        fault_link = [fault_library, '-Wl,-rpath,@loader_path']
+    else:
+        fault_link = [faults, WRAPS]
     if args.mode == 'sanitize':
         check_sanitizer_gate(common, work)
         command = [*common, *SANITIZER_FLAGS,
-                   '-o', work / 'probe', *sources, *sorted((ROOT / 'src/core').glob('*.c')), WRAPS]
+                   '-o', work / 'probe', probe,
+                   *sorted((ROOT / 'src/core').glob('*.c')), *fault_link]
     else:
         subprocess.run([*common, '-O0', '--coverage', '-c', ROOT / 'src/core/qcow2.c',
                         '-o', work / 'qcow2.o'], check=True)
         # Link the instrumented object first; the archive supplies the other core objects.
         lib = Path(args.bin_dir).resolve().parents[1] / 'obj' / Path(args.bin_dir).name / 'libnextufs.a'
-        command = [*common, '-O0', '--coverage', '-o', work / 'probe', *sources,
-                   work / 'qcow2.o', lib, WRAPS]
+        command = [*common, '-O0', '--coverage', '-o', work / 'probe', probe,
+                   work / 'qcow2.o', lib, *fault_link]
     subprocess.run(command, check=True)
     print(f'Instrumentation: {work}', flush=True)
     result = subprocess.run([sys.executable, '-B', ROOT / 'tests/run.py', 'qcow2',

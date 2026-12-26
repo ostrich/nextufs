@@ -22,7 +22,10 @@ def run(*args, **kwargs):
 
 def digest(path):
     with open(path, 'rb') as f:
-        return hashlib.file_digest(f, 'sha256').hexdigest()
+        value = hashlib.sha256()
+        for chunk in iter(lambda: f.read(1024 * 1024), b''):
+            value.update(chunk)
+        return value.hexdigest()
 
 
 def check(image):
