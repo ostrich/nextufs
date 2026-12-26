@@ -55,29 +55,16 @@ usage(FILE *out, const char *argv0)
 }
 
 static int
-file_size_bytes(const char *path, uint64_t *size_out)
-{
-	struct stat st;
-
-	if (stat(path, &st) < 0)
-		return -errno;
-	if (!S_ISREG(st.st_mode))
-		return -EINVAL;
-	if (st.st_size < 0)
-		return -EINVAL;
-	*size_out = (uint64_t)st.st_size;
-	return 0;
-}
-
-static int
 open_supported_image(struct image_open_result *out, const char *path, int writable)
 {
+	struct stat st;
 	int rc;
 
 	memset(out, 0, sizeof(*out));
-	rc = file_size_bytes(path, &out->backing_size);
-	if (rc < 0)
-		return rc;
+	if (stat(path, &st) < 0)
+		return -errno;
+	if (!S_ISREG(st.st_mode) || st.st_size < 0)
+		return -EINVAL;
 	memset(&out->img, 0, sizeof(out->img));
 	rc = nextufs_image_open_source(&out->img, path,
 	    writable ? NEXTUFS_OPEN_READ_WRITE : NEXTUFS_OPEN_READ_ONLY);
@@ -87,16 +74,40 @@ open_supported_image(struct image_open_result *out, const char *path, int writab
 		nextufs_image_close(&out->img);
 		return -ENOTSUP;
 	}
+	if (fstat(out->img.fd, &st) < 0) {
+		rc = -errno;
+		nextufs_image_close(&out->img);
+		return rc;
+	}
+	if (!S_ISREG(st.st_mode) || st.st_size < 0) {
+		nextufs_image_close(&out->img);
+		return -EINVAL;
+	}
+	out->backing_size = (uint64_t)st.st_size;
 	out->labeled = out->img.used_disk_label != 0;
 	return 0;
 }
 
 static int
-validate_labeled_grow_layout(const struct nextufs_image *img)
+validate_labeled_grow_layout(const struct nextufs_image *img,
+    uint64_t target_slice_bytes)
 {
+	int rc;
+
 	if (!img->used_disk_label)
 		return 0;
-	return nextufs_label_validate_single_slice_fd(img->fd, img->slice_base);
+	rc = nextufs_label_validate_grow_fd(img->fd, img->slice_base,
+	    img->slice_size, target_slice_bytes);
+	if (rc == -EUCLEAN)
+		nextufs_report_error(stderr, "resize",
+		    "disk label copies disagree on UFS slice boundaries");
+	else if (rc == -ERANGE)
+		nextufs_report_error(stderr, "resize",
+		    "target size cannot be represented by all disk label copies");
+	else if (rc < 0)
+		fprintf(stderr,
+		    "nextufs resize: unsupported labeled image layout: %d\n", rc);
+	return rc;
 }
 
 static uint64_t
@@ -812,25 +823,32 @@ resize_grow(const char *path, const char *sectors_arg, int force)
 		return 1;
 	}
 	img = &opened.img;
-	if (opened.labeled) {
-		if (target_backing_bytes <= (uint64_t)img->slice_base) {
-			fprintf(stderr, "nextufs resize: target image size is smaller than the slice base\n");
-			nextufs_image_close(img);
-			return 1;
-		}
-		target_slice_bytes = target_backing_bytes - (uint64_t)img->slice_base;
-	} else {
-		target_slice_bytes = target_backing_bytes;
+	if (img->slice_base != 0 && !opened.labeled) {
+		fprintf(stderr, "nextufs resize: unlabeled filesystem does not start at byte zero\n");
+		nextufs_image_close(img);
+		return 1;
 	}
+	if (opened.labeled &&
+	    (uint64_t)img->slice_base + (uint64_t)img->slice_size !=
+	    opened.backing_size) {
+		fprintf(stderr, "nextufs resize: labeled image has bytes beyond its UFS slice\n");
+		nextufs_image_close(img);
+		return 1;
+	}
+	if (target_backing_bytes <= opened.backing_size) {
+		fprintf(stderr, "nextufs resize: target size is not larger than the image\n");
+		nextufs_image_close(img);
+		return 1;
+	}
+	/* Raw images start at zero and labeled slices reach the current EOF. */
+	target_slice_bytes = target_backing_bytes - (uint64_t)img->slice_base;
 	if (target_slice_bytes <= (uint64_t)img->slice_size) {
 		fprintf(stderr, "nextufs resize: target size is not larger than filesystem\n");
 		nextufs_image_close(img);
 		return 1;
 	}
-	rc = validate_labeled_grow_layout(img);
+	rc = validate_labeled_grow_layout(img, target_slice_bytes);
 	if (rc < 0) {
-		fprintf(stderr,
-		    "nextufs resize: unsupported labeled image layout: %d\n", rc);
 		nextufs_image_close(img);
 		return 1;
 	}

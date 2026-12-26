@@ -14,6 +14,20 @@ grow_and_check()
 	"$NEXTUFS" fsck -n "$image"
 }
 
+reject_growth()
+{
+	cp "$1" "$WORK/before.img"
+	status=0
+	output=$("$NEXTUFS" resize grow "$1" "$2" 2>&1) || status=$?
+	if [ "$status" -ne 1 ] || [ "$output" != "nextufs resize: $3" ]; then
+		echo "unexpected result growing $1 to $2 (exit $status)" >&2
+		echo "expected: nextufs resize: $3" >&2
+		echo "received: $output" >&2
+		exit 1
+	fi
+	cmp "$WORK/before.img" "$1"
+}
+
 "$NEXTUFS" resize --help >/dev/null
 "$NEXTUFS" resize grow --help >/dev/null
 
@@ -58,13 +72,69 @@ grow_and_check "$WORK/exact-existing.raw" 74752
 grow_and_check "$WORK/labeled.img" 66561
 grow_and_check "$WORK/labeled.img" 66568
 
+# A label can describe a valid slice inside a larger file. Growth must not
+# discard or absorb the bytes following that slice.
+"$NEXTUFS" mkimg --force-overwrite "$WORK/labeled-tail.img" 8M >/dev/null
+cp "$WORK/labeled-tail.img" "$WORK/grown.img"
+grow_and_check "$WORK/grown.img" 12288
+truncate -s 12M "$WORK/labeled-tail.img"
+printf 'preserve trailing bytes' | dd of="$WORK/labeled-tail.img" \
+	bs=1 seek=$((11 * 1024 * 1024)) conv=notrunc status=none
+for size in 10M 16M; do
+	reject_growth "$WORK/labeled-tail.img" "$size" \
+	    'labeled image has bytes beyond its UFS slice'
+done
+"$NEXTUFS" fsck -n "$WORK/labeled-tail.img" >/dev/null
+
+# Simulate an interrupted label update. The first copy reaches EOF, but
+# one or more checksummed copies still describe the shorter slice.
+for copies in 1 3; do
+	cp "$WORK/labeled-tail.img" "$WORK/conflict.img"
+	dd if="$WORK/grown.img" of="$WORK/conflict.img" bs=7680 count="$copies" \
+	    conv=notrunc status=none
+	reject_growth "$WORK/conflict.img" 16M \
+	    'disk label copies disagree on UFS slice boundaries'
+done
+
+# Give the last copy 2 KiB sectors without moving either slice boundary.
+# An odd number of KiB would leave that copy behind during growth.
+python3 - "$WORK/grown.img" <<'PY'
+import struct
+import sys
+
+with open(sys.argv[1], 'r+b') as image:
+    offset = 3 * 7680
+    image.seek(offset)
+    label = bytearray(image.read(0x230))
+    assert label[:4] == b'dlV3'
+    label[0x5e:0x60] = (2048).to_bytes(2, 'big')  # sector size
+    label[0x70:0x72] = (160 // 2).to_bytes(2, 'big')  # front porch
+    label[0xc3:0xc6] = ((12288 - 160) // 2).to_bytes(3, 'big')  # partition a
+    # The V3 checksum excludes the label block number and checksum field.
+    label[4:8] = bytes(4)
+    checksum = sum(struct.unpack('>279H', label[:-2])) % 65535 or 65535
+    label[-2:] = checksum.to_bytes(2, 'big')
+    label[4:8] = (offset // 512).to_bytes(4, 'big')
+    image.seek(offset)
+    image.write(label)
+PY
+reject_growth "$WORK/grown.img" 12289 \
+    'target size cannot be represented by all disk label copies'
+grow_and_check "$WORK/grown.img" 12290
+
+# An unlabeled UFS found after a prefix needs different size arithmetic.
+# Reject it until that layout has an explicit, verified growth implementation.
+"$NEXTUFS" mkimg --raw --force-overwrite "$WORK/offset-source.raw" 8M >/dev/null
+"$NEXTUFS" mkfile "$WORK/offset-source.raw" /marker 'offset payload' >/dev/null
+dd if=/dev/zero of="$WORK/offset.raw" bs=1024 count=160 status=none
+cat "$WORK/offset-source.raw" >>"$WORK/offset.raw"
+reject_growth "$WORK/offset.raw" 12M \
+    'unlabeled filesystem does not start at byte zero'
+"$NEXTUFS" browse --raw "$WORK/offset.raw" /marker > "$WORK/offset.payload"
+test "$(cat "$WORK/offset.payload")" = 'offset payload'
+
 # A new group must have room for its metadata. Reject before changing the image.
-cp "$WORK/base.raw" "$WORK/too-small.raw"
-if "$NEXTUFS" resize grow "$WORK/too-small.raw" 65537 > "$WORK/too-small.log" 2>&1; then
-	echo 'resize unexpectedly accepted a group too small for its metadata' >&2
-	exit 1
-fi
-grep -F 'target ends before metadata for cylinder group' "$WORK/too-small.log" >/dev/null
-cmp "$WORK/base.raw" "$WORK/too-small.raw"
+reject_growth "$WORK/base.raw" 65537 \
+    'target ends before metadata for cylinder group 8'
 
 echo 'resize regressions passed'

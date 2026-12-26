@@ -294,6 +294,11 @@ Grow a supported raw UFS image or supported single-slice labeled NeXT disk
 image offline.
 For labeled disk images, the requested size is the final image size.
 For raw filesystem images, the requested size is the final filesystem size.
+The target must exceed the current backing file size.
+The UFS slice must extend to the end of the labeled image.
+All disk label copies must agree on the slice boundaries and be able to
+represent the new size.
+Raw filesystems must start at byte zero.
 .Pp
 Bare numeric sizes are interpreted as 1 KiB sectors.
 Sizes may also use

@@ -334,8 +334,16 @@ nextufs_label_write_path(const char *target, uint64_t image_bytes,
 }
 
 static int
+label_slice_size_fits(uint64_t slice_bytes, uint32_t secsize)
+{
+	/* Zero and the all-ones 24-bit value both mark an unused partition. */
+	return secsize != 0 && slice_bytes != 0 && slice_bytes % secsize == 0 &&
+	    slice_bytes / secsize < PART_UNUSED_SIZE;
+}
+
+static int
 validate_one_label_copy(int fd, off_t label_off, off_t slice_base,
-    int *matched_out)
+    off_t slice_size, uint64_t target_slice_bytes, int *matched_out)
 {
 	uint8_t label[LABEL_VALIDATE_SIZE];
 	const uint8_t *dt;
@@ -383,15 +391,21 @@ validate_one_label_copy(int fd, off_t label_off, off_t slice_base,
 		return -ENOTSUP;
 	if (strcmp((const char *)(root_part + PART_TYPE_OFF), "4.3BSD") != 0)
 		return -ENOTSUP;
+	/* Every copy that grow will rewrite must describe the same byte range. */
 	if (((uint64_t)front + read_be24(root_part + PART_BASE_OFF)) *
-	    secsize != (uint64_t)slice_base)
-		return -EINVAL;
+	    secsize != (uint64_t)slice_base ||
+	    (uint64_t)read_be24(root_part + PART_SIZE_OFF) * secsize !=
+	    (uint64_t)slice_size)
+		return -EUCLEAN;
+	if (!label_slice_size_fits(target_slice_bytes, secsize))
+		return -ERANGE;
 	*matched_out = 1;
 	return 0;
 }
 
 int
-nextufs_label_validate_single_slice_fd(int fd, off_t slice_base)
+nextufs_label_validate_grow_fd(int fd, off_t slice_base, off_t slice_size,
+    uint64_t target_slice_bytes)
 {
 	off_t off;
 	int matched = 0;
@@ -401,7 +415,8 @@ nextufs_label_validate_single_slice_fd(int fd, off_t slice_base)
 	    off += DEV_SECTOR_SIZE) {
 		int copy_matched;
 
-		rc = validate_one_label_copy(fd, off, slice_base, &copy_matched);
+		rc = validate_one_label_copy(fd, off, slice_base, slice_size,
+		    target_slice_bytes, &copy_matched);
 		if (rc < 0)
 			return rc;
 		matched += copy_matched;
@@ -441,17 +456,16 @@ patch_one_label_partition_size(int fd, off_t label_off, off_t slice_base,
 	front = nextufs__read_be16(dt + DT_FRONT_OFF);
 	rootpartition = (char)dt[DT_ROOTPART_OFF];
 	if (rootpartition < 'a' ||
-	    rootpartition >= 'a' + NEXTUFS_LABEL_PART_COUNT ||
-	    secsize == 0 || (slice_bytes % secsize) != 0)
+	    rootpartition >= 'a' + NEXTUFS_LABEL_PART_COUNT)
 		return 0;
-	size_blocks = (uint32_t)(slice_bytes / secsize);
-	if (size_blocks > 0xffffffU)
-		return -EFBIG;
 	part_index = rootpartition - 'a';
 	part = dt + DT_PARTITIONS_OFF + ((size_t)part_index * DT_PARTITION_SIZE);
 	if (((uint64_t)front + read_be24(part + PART_BASE_OFF)) * secsize !=
 	    (uint64_t)slice_base)
 		return 0;
+	if (!label_slice_size_fits(slice_bytes, secsize))
+		return -ERANGE;
+	size_blocks = (uint32_t)(slice_bytes / secsize);
 	write_be24(part + PART_SIZE_OFF, size_blocks);
 	if (version == DL_V3) {
 		memcpy(tmp, label, sizeof(tmp));

@@ -163,9 +163,11 @@ an existing target is intentional:
 nextufs mkimg --force-overwrite /tmp/nextufs.img 256M
 ```
 
-Grow a supported image offline, including partial cylinder groups. Targets must
-leave room for any new cylinder group metadata. Bare numbers are interpreted as
-1 KiB sectors:
+Grow a supported image offline, including partial cylinder groups. The target
+must exceed the backing file size and leave room for new cylinder group metadata.
+On labeled images, the UFS slice must extend to the end of the file. All label
+copies must agree on its boundaries and be able to store the new size.
+Raw filesystems must start at byte zero. Bare numbers specify 1 KiB sectors.
 
 ```sh
 nextufs resize grow /path/to/source 2097152

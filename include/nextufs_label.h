@@ -44,7 +44,8 @@ int nextufs_label_decode(struct nextufs_disk_label *dl, const uint8_t *buf,
 int nextufs_label_is_version(uint32_t version);
 int nextufs_label_pick_slice(const struct nextufs_disk_label *dl,
 	off_t *slice_base_out, off_t *slice_size_out);
-int nextufs_label_validate_single_slice_fd(int fd, off_t slice_base);
+int nextufs_label_validate_grow_fd(int fd, off_t slice_base, off_t slice_size,
+	uint64_t target_slice_bytes);
 int nextufs_label_patch_slice_size_fd(int fd, off_t slice_base,
 	uint64_t slice_bytes, int *patched_count);
 
